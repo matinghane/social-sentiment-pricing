@@ -516,7 +516,19 @@ class SyncService:
             await self.db.commit()
 
         if sync_type == "full":
-            deleted = await self._handle_deletions(integration, seen_link_keys)
+            if seen_link_keys:
+                deleted = await self._handle_deletions(integration, seen_link_keys)
+            else:
+                # A full fetch that returns nothing is far more likely a bad
+                # fetch (wrong shop, scope, query) than a store that deleted
+                # everything. Disabling every link on that evidence makes all
+                # products show as "not found", so fail the sync instead.
+                linked = await self._count_linked_products(integration.id)
+                if linked > 0:
+                    raise SyncError(
+                        f"The store returned no products, but {linked} products are linked. "
+                        "Nothing was unlinked. Check the store connection and try again."
+                    )
 
         return created, updated, deleted
 

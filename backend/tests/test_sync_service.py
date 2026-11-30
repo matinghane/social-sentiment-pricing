@@ -528,6 +528,54 @@ class TestHandleDeletions:
         assert deleted == 0
 
 
+class TestSyncProductsEmptyFetchGuard:
+    """A full sync that fetches nothing must not disable existing links."""
+
+    @staticmethod
+    def _service_returning(products):
+        svc, db = _make_service()
+        fetch_result = MagicMock(success=True, products=products, has_more=False, next_cursor=None)
+        platform_service = MagicMock()
+        platform_service.fetch_products = AsyncMock(return_value=fetch_result)
+        svc.get_service = MagicMock(return_value=platform_service)
+        svc._handle_deletions = AsyncMock(return_value=0)
+        svc._upsert_product = AsyncMock(return_value=(0, 1))
+        return svc
+
+    @pytest.mark.asyncio
+    async def test_empty_full_fetch_with_links_raises_and_keeps_links(self):
+        svc = self._service_returning([])
+        svc._count_linked_products = AsyncMock(return_value=3)
+
+        with pytest.raises(SyncError, match="Nothing was unlinked"):
+            await svc._sync_products(_FakeIntegration(), "full")
+
+        svc._handle_deletions.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_empty_full_fetch_without_links_succeeds(self):
+        svc = self._service_returning([])
+        svc._count_linked_products = AsyncMock(return_value=0)
+
+        assert await svc._sync_products(_FakeIntegration(), "full") == (0, 0, 0)
+        svc._handle_deletions.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_non_empty_full_fetch_still_handles_deletions(self):
+        svc = self._service_returning([_FakeExternalProduct(id="ext-1")])
+        svc._handle_deletions = AsyncMock(return_value=2)
+
+        assert await svc._sync_products(_FakeIntegration(), "full") == (0, 1, 2)
+        svc._handle_deletions.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_empty_incremental_fetch_is_not_an_error(self):
+        svc = self._service_returning([])
+        svc._count_linked_products = AsyncMock(return_value=3)
+
+        assert await svc._sync_products(_FakeIntegration(), "incremental") == (0, 0, 0)
+
+
 class TestCountLinkedProducts:
     @pytest.mark.asyncio
     async def test_counts(self):
