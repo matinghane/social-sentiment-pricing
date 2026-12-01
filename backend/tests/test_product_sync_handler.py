@@ -446,3 +446,42 @@ class TestSyncAllProducts:
 
         assert d == 0
         link_repo.disable_missing.assert_not_awaited()
+
+
+class TestSyncAllProductsEmptyFetchGuard:
+    """A full sync that fetches nothing must not disable existing links.
+
+    Mirrors TestSyncProductsEmptyFetchGuard for the Celery single-pass path.
+    """
+
+    @pytest.mark.asyncio
+    async def test_empty_full_fetch_with_links_raises_and_keeps_links(self):
+        handler, _db, _prod_repo, link_repo = _make_handler()
+        sync_result = _make_sync_result(products=[], has_more=False)
+        mock_service = AsyncMock()
+        mock_service.fetch_products = AsyncMock(return_value=sync_result)
+        link_repo.count_active = AsyncMock(return_value=3)
+        link_repo.disable_missing = AsyncMock(return_value=3)
+
+        with patch.object(ProductSyncHandler, "get_service", return_value=mock_service):
+            with patch("services.integration.handlers.product_sync_handler.decrypt_token", return_value="token"):
+                with pytest.raises(SyncError, match="Nothing was unlinked"):
+                    await handler.sync_all_products(_make_integration(), "full")
+
+        link_repo.disable_missing.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_empty_full_fetch_without_links_succeeds(self):
+        handler, _db, _prod_repo, link_repo = _make_handler()
+        sync_result = _make_sync_result(products=[], has_more=False)
+        mock_service = AsyncMock()
+        mock_service.fetch_products = AsyncMock(return_value=sync_result)
+        link_repo.count_active = AsyncMock(return_value=0)
+        link_repo.disable_missing = AsyncMock(return_value=0)
+
+        with patch.object(ProductSyncHandler, "get_service", return_value=mock_service):
+            with patch("services.integration.handlers.product_sync_handler.decrypt_token", return_value="token"):
+                created, updated, deleted = await handler.sync_all_products(_make_integration(), "full")
+
+        assert (created, updated, deleted) == (0, 0, 0)
+        link_repo.disable_missing.assert_not_awaited()

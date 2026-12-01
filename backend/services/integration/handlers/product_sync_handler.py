@@ -145,12 +145,22 @@ class ProductSyncHandler:
             self.db.add(integration)
             await self.db.commit()
 
-        # Handle deletions (only for full sync)
+        # Handle deletions (only for full sync).
+        # A full fetch that returns nothing is far more likely a bad fetch
+        # than a store that deleted everything. Same guard as SyncService._sync_products.
         if sync_type == "full":
-            deleted = await self.link_repo.disable_missing(
-                integration.id,
-                seen_external_ids,
-            )
+            if seen_external_ids:
+                deleted = await self.link_repo.disable_missing(
+                    integration.id,
+                    seen_external_ids,
+                )
+            else:
+                linked = await self.link_repo.count_active(integration.id)
+                if linked > 0:
+                    raise SyncError(
+                        f"The store returned no products, but {linked} products are linked. "
+                        "Nothing was unlinked. Check the store connection and try again."
+                    )
 
         return created, updated, deleted
 
