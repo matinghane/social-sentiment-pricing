@@ -22,6 +22,7 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from kombu.exceptions import OperationalError
 from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -96,13 +97,39 @@ async def trigger_sync(
     db.add(sync_log)
     await db.commit()
 
-    # Dispatch to Celery sync queue — proper retries, error handling, status reset
+    # Dispatch to Celery sync queue — proper retries, error handling, status reset.
+    # syncing is already committed. If the broker is down, roll that back to
+    # error here. The watchdog is not a substitute for a failed publish.
     from workers.tasks.sync_tasks import sync_integration_products
 
-    sync_integration_products.apply_async(
-        args=[str(integration_id), str(current_user.id)],
-        queue="sync",
-    )
+    try:
+        sync_integration_products.apply_async(
+            args=[str(integration_id), str(current_user.id)],
+            queue="sync",
+        )
+    except OperationalError as exc:
+        # Do not log str(exc): a broker URL can carry a password.
+        logger.error(
+            "Sync dispatch failed for integration %s (%s)",
+            integration_id,
+            type(exc).__name__,
+        )
+        finished = datetime.now(UTC)
+        integration.sync_status = "error"
+        integration.error_message = (
+            "Could not start the sync because the job queue is unavailable. Please try again."
+        )
+        sync_log.success = False
+        sync_log.completed_at = finished
+        sync_log.duration_seconds = (finished - sync_log.started_at).total_seconds()
+        sync_log.error_details = integration.error_message
+        db.add(integration)
+        db.add(sync_log)
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=integration.error_message,
+        )
 
     logger.info(
         f"Sync dispatched to Celery for integration {integration_id} "
