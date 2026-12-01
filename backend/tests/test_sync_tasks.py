@@ -17,6 +17,7 @@ import pytest
 from workers.tasks.sync_tasks import (
     _handle_sync_error,
     _orchestrate_sync,
+    _sync_chunk,
 )
 from workers.tasks.sync_verification_tasks import _recover_stuck_syncs
 
@@ -234,3 +235,69 @@ class TestStuckSyncWatchdog:
         assert log.completed_at is None
         assert log.success is None
         db.commit.assert_not_awaited()
+
+
+class TestChunkUpsertCommitsLinks:
+    """BUG 303.02: chunk upserts must commit, or the links roll back.
+
+    The commit is already in _sync_chunk. This test locks it in.
+    Name-match fallback is out of scope.
+    """
+
+    @pytest.mark.asyncio
+    async def test_chunk_upsert_commits_and_creates_link(self):
+        integration = _shopify_integration()
+        maker, db = _session_maker(_scalars_first(integration))
+        order = []
+
+        external = SimpleNamespace(
+            id="ext-1",
+            title="Widget",
+            sku="SKU-1",
+            price=12,
+            compare_at_price=None,
+            variants=None,
+        )
+        fetch = SimpleNamespace(success=True, products=[external], error=None)
+        shopify = MagicMock()
+        shopify.fetch_products = AsyncMock(return_value=fetch)
+
+        product_repo = MagicMock()
+        product_repo.find_by_sku = AsyncMock(return_value=None)
+        product_repo.create = AsyncMock(return_value=SimpleNamespace(id=UUID(_USER_ID)))
+
+        link_repo = MagicMock()
+        link_repo.find_by_external_id = AsyncMock(return_value=None)
+
+        async def _create_link(**kwargs):
+            order.append(("link", kwargs))
+
+        link_repo.create = AsyncMock(side_effect=_create_link)
+
+        async def _commit():
+            order.append("commit")
+
+        db.commit = AsyncMock(side_effect=_commit)
+
+        with (
+            patch("workers.tasks.sync_tasks.get_task_session_maker", return_value=maker),
+            patch("workers.tasks.sync_tasks.decrypt_token", return_value="token"),
+            patch("services.integration.shopify_service.ShopifyService", return_value=shopify),
+            patch(
+                "services.integration.repositories.product_repo.ProductRepository",
+                return_value=product_repo,
+            ),
+            patch(
+                "services.integration.repositories.link_repo.LinkRepository",
+                return_value=link_repo,
+            ),
+        ):
+            result = await _sync_chunk(MagicMock(), _INTEGRATION_ID, _USER_ID, None, 100)
+
+        assert result["success"] is True
+        assert result["created"] == 1
+        assert order[0][0] == "link"
+        assert order[0][1]["external_product_id"] == "ext-1"
+        assert order[0][1]["integration_id"] == integration.id
+        assert order[1] == "commit"
+        db.commit.assert_awaited()
