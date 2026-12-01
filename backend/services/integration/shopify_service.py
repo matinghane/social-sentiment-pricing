@@ -56,6 +56,7 @@ from core.config import settings
 from .base import EcommerceService
 from .exceptions import CredentialsInvalidError, RateLimitedError
 from .http_client import RetryableClient
+from .rate_limit import shopify_graphql_budget
 from .retry import RetryConfig, execute_with_retry
 from .schemas import ConnectionStatus, OAuthResult
 from .shopify_orders import ShopifyOrdersMixin
@@ -146,6 +147,7 @@ class ShopifyService(
             json=payload,
         )
         body = response.json()
+        await shopify_graphql_budget.record_response(shop_domain, body)
 
         if body.get("errors"):
             msgs = "; ".join(e.get("message", "") for e in body["errors"])

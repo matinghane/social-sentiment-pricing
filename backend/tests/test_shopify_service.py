@@ -194,6 +194,8 @@ for _clean in ["services.integration.shopify_service", "services.integration.woo
 # --- import under test ---
 from services.integration.shopify_service import ShopifyService
 
+_shopify_service_mod = sys.modules["services.integration.shopify_service"]
+
 # Restore
 for _name, _mod in _stubs.items():
     if _name in sys.modules and sys.modules[_name] is _mod:
@@ -263,6 +265,25 @@ def _gql_product_node(
 def _gql_response(data: dict) -> dict:
     """Wrap data in a standard GraphQL response envelope."""
     return {"data": data}
+
+
+class _IdleGraphQLBudget:
+    """Keep existing Shopify tests off Redis. Sync #7 covers the real budget."""
+
+    async def record_response(self, *args, **kwargs):
+        return None
+
+    async def remaining(self, *args, **kwargs):
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _keep_graphql_budget_off_redis(monkeypatch):
+    # Patch the module object captured at import. A string path re-imports
+    # through whatever stub is in sys.modules and breaks this file in the full suite.
+    if not hasattr(_shopify_service_mod, "shopify_graphql_budget"):
+        return
+    monkeypatch.setattr(_shopify_service_mod, "shopify_graphql_budget", _IdleGraphQLBudget())
 
 
 def _mock_httpx_response(data, status_code=200):

@@ -7,6 +7,7 @@ Proactively tracks API rate limits to avoid hitting them.
 """
 
 import asyncio
+import json
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -119,5 +120,101 @@ class RateLimitTracker:
                 del self._states[store_url]
 
 
-# Global instance
+# Global instance. WooCommerce keeps using this header path.
 rate_limit_tracker = RateLimitTracker()
+
+
+_GRAPHQL_BUDGET_PREFIX = "shopify:graphql:budget:"
+
+
+def _normalize_shop_domain(shop_domain: str) -> str:
+    domain = (shop_domain or "").strip().lower()
+    if "://" in domain:
+        domain = domain.split("://", 1)[1]
+    return domain.split("/", 1)[0].rstrip("/")
+
+
+def _throttle_status(body: object) -> dict | None:
+    """Return throttleStatus only when currentlyAvailable is a real number."""
+    if not isinstance(body, dict):
+        return None
+    extensions = body.get("extensions")
+    if not isinstance(extensions, dict):
+        return None
+    cost = extensions.get("cost")
+    if not isinstance(cost, dict):
+        return None
+    status = cost.get("throttleStatus")
+    if not isinstance(status, dict):
+        return None
+    available = status.get("currentlyAvailable")
+    if isinstance(available, bool) or not isinstance(available, (int, float)):
+        return None
+    return status
+
+
+class ShopifyGraphQLBudget:
+    """One GraphQL request budget per shop domain, shared across workers in Redis.
+
+    The remaining points come from each response's
+    extensions.cost.throttleStatus.currentlyAvailable. A missing
+    throttleStatus is an error and is stored as zero remaining, never as
+    unlimited.
+    """
+
+    def __init__(self, redis_client=None):
+        self._redis = redis_client
+
+    def budget_key(self, shop_domain: str) -> str:
+        return f"{_GRAPHQL_BUDGET_PREFIX}{_normalize_shop_domain(shop_domain)}"
+
+    async def _client(self):
+        if self._redis is None:
+            import redis.asyncio as aioredis
+
+            from core.config import settings
+
+            # Do not log settings.REDIS_URL.
+            self._redis = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+        return self._redis
+
+    async def record_response(self, shop_domain: str, body: object) -> None:
+        status = _throttle_status(body)
+        client = await self._client()
+        key = self.budget_key(shop_domain)
+        if status is None:
+            logger.error(
+                "Shopify GraphQL response for shop %s is missing throttleStatus; "
+                "not treating the request budget as unlimited",
+                shop_domain,
+            )
+            payload = {
+                "currentlyAvailable": 0,
+                "maximumAvailable": None,
+                "restoreRate": None,
+                "unlimited": False,
+                "missing": True,
+            }
+        else:
+            payload = {
+                "currentlyAvailable": status["currentlyAvailable"],
+                "maximumAvailable": status.get("maximumAvailable"),
+                "restoreRate": status.get("restoreRate"),
+                "unlimited": False,
+                "missing": False,
+            }
+        await client.set(key, json.dumps(payload))
+
+    async def remaining(self, shop_domain: str):
+        client = await self._client()
+        raw = await client.get(self.budget_key(shop_domain))
+        if raw is None:
+            return None
+        data = json.loads(raw)
+        if data.get("unlimited") is True:
+            raise RuntimeError(f"Shopify GraphQL budget for {shop_domain} was marked unlimited")
+        return data.get("currentlyAvailable")
+
+
+# Shared by every Shopify GraphQL call in this process. The Redis key is per shop.
+shopify_graphql_budget = ShopifyGraphQLBudget()

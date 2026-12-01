@@ -160,6 +160,7 @@ async def _close_open_sync_log(
     updated: int = 0,
     deleted: int = 0,
     error_details: str | None = None,
+    apply_counts: bool = True,
 ) -> None:
     """
     Close the most recent open IntegrationSyncLog for this integration.
@@ -192,9 +193,12 @@ async def _close_open_sync_log(
             now = datetime.now(UTC)
             sync_log.success = success
             sync_log.completed_at = now
-            sync_log.products_created = created
-            sync_log.products_updated = updated
-            sync_log.products_deleted = deleted
+            # Parallel chunks already added their counts with SQL `column = column + :n`.
+            # Overwriting here would replace that sum with whatever this caller passed.
+            if apply_counts:
+                sync_log.products_created = created
+                sync_log.products_updated = updated
+                sync_log.products_deleted = deleted
             sync_log.duration_seconds = (now - sync_log.started_at).total_seconds()
             if error_details:
                 sync_log.error_details = error_details[:1000]
@@ -206,6 +210,57 @@ async def _close_open_sync_log(
             integration_id=integration_id,
             error=str(exc),
         )
+
+
+async def _fetch_open_sync_log(db, integration_id: str):
+    """Return the open sync log, or None. Does not create one."""
+    from models.integration import IntegrationSyncLog
+
+    stmt = (
+        select(IntegrationSyncLog)
+        .where(IntegrationSyncLog.integration_id == UUID(integration_id))
+        .where(IntegrationSyncLog.completed_at.is_(None))
+        .order_by(IntegrationSyncLog.started_at.desc())
+        .limit(1)
+    )
+    result = await db.execute(stmt)
+    return result.scalars().first()
+
+
+async def _increment_open_sync_counters(
+    db,
+    integration_id: str,
+    created: int,
+    updated: int,
+    deleted: int,
+) -> None:
+    """Add this chunk's counts with one SQL update: column = column + :n.
+
+    Two chunks can run this at the same time. The database applies each
+    addition to the current row, so neither increment is dropped.
+    """
+    from sqlalchemy import update
+
+    from models.integration import IntegrationSyncLog
+
+    open_log_id = (
+        select(IntegrationSyncLog.id)
+        .where(IntegrationSyncLog.integration_id == UUID(integration_id))
+        .where(IntegrationSyncLog.completed_at.is_(None))
+        .order_by(IntegrationSyncLog.started_at.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    stmt = (
+        update(IntegrationSyncLog)
+        .where(IntegrationSyncLog.id == open_log_id)
+        .values(
+            products_created=IntegrationSyncLog.products_created + int(created),
+            products_updated=IntegrationSyncLog.products_updated + int(updated),
+            products_deleted=IntegrationSyncLog.products_deleted + int(deleted),
+        )
+    )
+    await db.execute(stmt)
 
 
 # ==============================================================================
@@ -397,7 +452,8 @@ async def _orchestrate_sync_inner(
     # Attach the errback on the callback signature before the chord is
     # applied. chord(...)(callback) returns an AsyncResult, and Celery 5.6
     # AsyncResult has no link_error — calling it raises after the chunks
-    # are already dispatched, so the errback never runs.
+    # are already dispatched, so the errback never runs. A killed chunk
+    # then never calls sync_integration_products_error.
     callback.on_error(error_callback)
     chord(chunk_tasks)(callback)
 
@@ -491,6 +547,9 @@ async def _sync_chunk(
                 integration=integration,
                 external_products=sync_result.products,
             )
+            await _increment_open_sync_counters(
+                db, integration_id, created, updated, deleted,
+            )
 
             # AP-005 BUG 303.02: commit all upserts for this chunk.
             # Without this, the async session exits the `async with` block
@@ -556,9 +615,6 @@ async def _mark_sync_complete(
     from models.integration import Integration
 
     safe_results = chunk_results or []
-    total_created = sum(r.get("created", 0) for r in safe_results if r and r.get("success"))
-    total_updated = sum(r.get("updated", 0) for r in safe_results if r and r.get("success"))
-    total_deleted = sum(r.get("deleted", 0) for r in safe_results if r and r.get("success"))
     sentinel_fails = [r for r in safe_results if not r or not r.get("success")]
 
     session_maker = get_task_session_maker()
@@ -566,6 +622,20 @@ async def _mark_sync_complete(
         stmt = select(Integration).where(Integration.id == UUID(integration_id))
         result = await db.execute(stmt)
         integration = result.scalars().first()
+
+        # Chunks already added their counts in SQL. Read those columns.
+        # Summing the chunk dicts here drops any chunk whose result was lost,
+        # and it used to overwrite the log with that partial sum.
+        sync_log = await _fetch_open_sync_log(db, integration_id)
+        if sync_log is not None:
+            total_created = int(sync_log.products_created or 0)
+            total_updated = int(sync_log.products_updated or 0)
+            total_deleted = int(sync_log.products_deleted or 0)
+        else:
+            total_created = 0
+            total_updated = 0
+            total_deleted = 0
+
         if integration:
             integration.sync_status = "error" if sentinel_fails else "idle"
             integration.products_synced = total_created + total_updated
@@ -581,10 +651,8 @@ async def _mark_sync_complete(
         await _close_open_sync_log(
             db, integration_id,
             success=not sentinel_fails,
-            created=total_created,
-            updated=total_updated,
-            deleted=total_deleted,
             error_details=error_details,
+            apply_counts=False,
         )
         await db.commit()
 
@@ -615,7 +683,7 @@ def sync_integration_products_error(
 ) -> None:
     """
     Fires when a chunk exhausts retries and raises (not sentinel returns).
-    link_error only fires on raised exceptions. Handles the hard failure path.
+    The errback is attached with callback.on_error before the chord is sent.
     """
     return run_async(_handle_sync_error(request, exc, traceback, integration_id, user_id))
 
@@ -656,6 +724,7 @@ async def _handle_sync_error(
             db, integration_id,
             success=False,
             error_details=f"Chord error: {type(exc).__name__}: {str(exc)[:400]}",
+            apply_counts=False,
         )
         await db.commit()
         logger.info("sync dead-letter recorded", integration_id=integration_id)
