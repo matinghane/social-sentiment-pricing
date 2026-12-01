@@ -65,9 +65,12 @@ def make_mock_db():
     return db
 
 
-def make_product(current_price=Decimal("100.00")):
+def make_product(current_price=Decimal("100.00"), auto_pricing_enabled=True):
     p = MagicMock()
     p.current_price = current_price
+    # Unlocked unless a test says otherwise. There is no is_locked column;
+    # auto_pricing_enabled False is the product-level lock.
+    p.auto_pricing_enabled = auto_pricing_enabled
     return p
 
 
@@ -98,7 +101,7 @@ def make_settings(
 
 class TestDefaultSettings:
     def test_auto_approve_enabled(self):
-        assert DEFAULT_SETTINGS["auto_approve_enabled"] is True
+        assert DEFAULT_SETTINGS["auto_approve_enabled"] is False
 
     def test_min_confidence(self):
         assert DEFAULT_SETTINGS["auto_approve_min_confidence"] == Decimal("0.70")
@@ -258,6 +261,15 @@ class TestCreateDefaultSettings:
         # but it should have been called with user_id and defaults
         assert result is not None
 
+    @pytest.mark.asyncio
+    async def test_new_row_auto_approve_is_off(self):
+        db = make_mock_db()
+        svc = SettingsService(db)
+
+        await svc._create_default_settings(USER_ID)
+
+        assert PricingSettings.call_args.kwargs["auto_approve_enabled"] is False
+
 
 # ============================================================
 # 6. update_settings
@@ -416,6 +428,25 @@ class TestCheckRequiresApproval:
         self.svc._is_blackout_period = MagicMock(return_value=False)
         result = self.svc.check_requires_approval(self.product, Decimal("0"), Decimal("0.9"), settings)
         assert result is False
+
+    def test_locked_product_requires_approval(self):
+        settings = make_settings()
+        self.svc._is_blackout_period = MagicMock(return_value=False)
+        product = make_product(auto_pricing_enabled=False)
+        result = self.svc.check_requires_approval(product, Decimal("3"), Decimal("0.9"), settings)
+        assert result is True
+
+    def test_missing_confidence_requires_approval(self):
+        settings = make_settings()
+        self.svc._is_blackout_period = MagicMock(return_value=False)
+        result = self.svc.check_requires_approval(self.product, Decimal("3"), None, settings)
+        assert result is True
+
+    def test_missing_change_percent_requires_approval(self):
+        settings = make_settings()
+        self.svc._is_blackout_period = MagicMock(return_value=False)
+        result = self.svc.check_requires_approval(self.product, None, Decimal("0.9"), settings)
+        assert result is True
 
 
 # ============================================================

@@ -20,8 +20,9 @@ class PricingSettings(SQLModel, table=True):
     # One settings record per user
     user_id: UUID = Field(sa_column=Column(PG_UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, unique=True, index=True))
 
-    # Auto-approval thresholds
-    auto_approve_enabled: bool = Field(default=True)
+    # Auto-approval thresholds.
+    # Off until the merchant opts in. A row that already exists keeps its stored value.
+    auto_approve_enabled: bool = Field(default=False)
     auto_approve_max_increase: Decimal = Field(
         default=Decimal("5.0"), decimal_places=2, description="Auto-approve price increases up to this %"
     )

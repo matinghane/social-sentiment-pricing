@@ -196,6 +196,9 @@ class TestProcessPending:
         mock_result = MagicMock()
         mock_result.scalars.return_value.all.return_value = [rec]
         db.execute.return_value = mock_result
+        unlocked = MagicMock()
+        unlocked.auto_pricing_enabled = True
+        db.get = AsyncMock(return_value=unlocked)
 
         mock_as_instance = AsyncMock()
         applied_rec = MagicMock()
@@ -245,6 +248,41 @@ class TestProcessPending:
     @patch("services.pricing.approval_service.ApprovalService")
     @patch("services.pricing.settings_service.SettingsService")
     @patch(f"{SERVICE_PATH}.select")
+    async def test_skips_locked_product(self, mock_select, MockSS, MockAS):
+        mock_chain = MagicMock()
+        mock_chain.where.return_value = mock_chain
+        mock_select.return_value = mock_chain
+
+        db = make_mock_db()
+        settings = make_settings()
+        mock_ss_instance = AsyncMock()
+        mock_ss_instance.get_or_create.return_value = settings
+        MockSS.return_value = mock_ss_instance
+
+        rec = make_recommendation()
+        mock_result = MagicMock()
+        mock_result.scalars.return_value.all.return_value = [rec]
+        db.execute.return_value = mock_result
+        locked = MagicMock()
+        locked.auto_pricing_enabled = False
+        db.get = AsyncMock(return_value=locked)
+
+        mock_as_instance = AsyncMock()
+        MockAS.return_value = mock_as_instance
+
+        svc = AutoApprovalService(db)
+        svc._in_blackout_period = MagicMock(return_value=False)
+        svc._check_daily_limit = AsyncMock(return_value=True)
+        svc._is_eligible = MagicMock(return_value=True)
+
+        result = await svc.process_pending(USER_ID)
+        assert result == []
+        mock_as_instance.auto_approve_and_apply.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @patch("services.pricing.approval_service.ApprovalService")
+    @patch("services.pricing.settings_service.SettingsService")
+    @patch(f"{SERVICE_PATH}.select")
     async def test_stops_when_daily_limit_hit(self, mock_select, MockSS, MockAS):
         mock_chain = MagicMock()
         mock_chain.where.return_value = mock_chain
@@ -261,6 +299,9 @@ class TestProcessPending:
         mock_result = MagicMock()
         mock_result.scalars.return_value.all.return_value = [rec1, rec2]
         db.execute.return_value = mock_result
+        unlocked = MagicMock()
+        unlocked.auto_pricing_enabled = True
+        db.get = AsyncMock(return_value=unlocked)
 
         MockAS.return_value = AsyncMock()
 
@@ -298,6 +339,9 @@ class TestProcessPending:
         mock_result = MagicMock()
         mock_result.scalars.return_value.all.return_value = [rec1, rec2]
         db.execute.return_value = mock_result
+        unlocked = MagicMock()
+        unlocked.auto_pricing_enabled = True
+        db.get = AsyncMock(return_value=unlocked)
 
         mock_as_instance = AsyncMock()
         applied_rec = MagicMock()
@@ -411,6 +455,30 @@ class TestIsEligible:
             "current_price": 100.0,
         }
         assert self.svc._is_eligible(rec_data, 5.0, 10.0, 0.70, None) is True
+
+    def test_missing_confidence_is_not_eligible(self):
+        rec_data = {
+            "change_percent": 3.0,
+            "confidence_score": None,
+            "current_price": 100.0,
+        }
+        assert self.svc._is_eligible(rec_data, 5.0, 10.0, 0.70, None) is False
+
+    def test_missing_change_percent_is_not_eligible(self):
+        rec_data = {
+            "change_percent": None,
+            "confidence_score": 0.80,
+            "current_price": 100.0,
+        }
+        assert self.svc._is_eligible(rec_data, 5.0, 10.0, 0.70, None) is False
+
+    def test_missing_current_price_is_not_eligible(self):
+        rec_data = {
+            "change_percent": 3.0,
+            "confidence_score": 0.80,
+            "current_price": None,
+        }
+        assert self.svc._is_eligible(rec_data, 5.0, 10.0, 0.70, None) is False
 
 
 # ============================================================

@@ -2,8 +2,8 @@
 """
 Pricing Settings Service - Manages user pricing configuration.
 
-FIX (2026-01-28) Priority 2: Creates default settings for new users,
-enabling auto-approval to work out of the box.
+FIX (2026-01-28) Priority 2: Creates default settings for new users.
+Auto-approval stays off until the merchant sets auto_approve_enabled.
 
 NOTE: DEFAULT_SETTINGS aligns with PricingSettings model Field defaults.
 """
@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 # Default settings for new users
 # NOTE: These match the PricingSettings model Field(default=...) values
 DEFAULT_SETTINGS = {
-    "auto_approve_enabled": True,
+    "auto_approve_enabled": False,
     "auto_approve_min_confidence": Decimal("0.70"),
     "auto_approve_max_increase": Decimal("5.0"),  # Model default: 5%
     "auto_approve_max_decrease": Decimal("10.0"),  # Model default: 10%
@@ -90,7 +90,7 @@ class SettingsService:
 
         logger.info(
             f"Created default PricingSettings for user {user_id}: "
-            f"auto_approve=True, min_confidence=0.70, "
+            f"auto_approve={settings.auto_approve_enabled}, min_confidence=0.70, "
             f"max_increase=5%, max_decrease=10%"
         )
 
@@ -120,7 +120,11 @@ class SettingsService:
         return settings
 
     def check_requires_approval(
-        self, product: Product, change_percent: Decimal, confidence: Decimal, settings: PricingSettings | None
+        self,
+        product: Product,
+        change_percent: Decimal | None,
+        confidence: Decimal | None,
+        settings: PricingSettings | None,
     ) -> bool:
         """
         Determine if a recommendation requires manual approval.
@@ -143,35 +147,26 @@ class SettingsService:
         if not settings.auto_approve_enabled:
             return True
 
-        # Below confidence threshold
-        if confidence < settings.auto_approve_min_confidence:
-            logger.debug(
-                f"Requires approval: confidence {confidence} < threshold {settings.auto_approve_min_confidence}"
-            )
+        # No lock column exists. auto_pricing_enabled False means the merchant
+        # has not opened this product to automatic price changes.
+        if product is None or getattr(product, "auto_pricing_enabled", False) is not True:
+            logger.debug("Requires approval: product is locked or missing")
             return True
 
-        # Exceeds increase threshold
-        if change_percent > 0 and change_percent > settings.auto_approve_max_increase:
-            logger.debug(
-                f"Requires approval: increase {change_percent}% > threshold {settings.auto_approve_max_increase}%"
-            )
-            return True
+        from services.pricing.auto_approval_service import recommendation_is_eligible
 
-        # Exceeds decrease threshold
-        if change_percent < 0 and abs(change_percent) > settings.auto_approve_max_decrease:
-            logger.debug(
-                f"Requires approval: decrease {abs(change_percent)}% > threshold {settings.auto_approve_max_decrease}%"
-            )
+        if not recommendation_is_eligible(
+            {
+                "change_percent": change_percent,
+                "confidence_score": confidence,
+                "current_price": getattr(product, "current_price", None),
+            },
+            settings.auto_approve_max_increase,
+            settings.auto_approve_max_decrease,
+            settings.auto_approve_min_confidence,
+            settings.require_approval_above_price,
+        ):
             return True
-
-        # High-value product check
-        if settings.require_approval_above_price:
-            if product.current_price > settings.require_approval_above_price:
-                logger.debug(
-                    f"Requires approval: price ${product.current_price} > "
-                    f"threshold ${settings.require_approval_above_price}"
-                )
-                return True
 
         # Blackout hours check
         if self._is_blackout_period(settings):

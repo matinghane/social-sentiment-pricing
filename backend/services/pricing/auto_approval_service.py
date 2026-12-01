@@ -6,10 +6,12 @@ Processes pending recommendations that meet auto-approval criteria.
 FIX (2026-01-28) Bug #2: Use SettingsService.get_or_create() instead of
 direct SELECT to ensure default settings exist for new users. Previously,
 new users without a PricingSettings row would never get auto-approvals.
+New rows are created with auto_approve_enabled=False. The merchant opts in.
 """
 
 import logging
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,8 +19,100 @@ from sqlmodel import func, select
 
 from models.price_recommendation import PriceRecommendation, RecommendationStatus
 from models.pricing_settings import PricingSettings
+from models.product import Product
 
 logger = logging.getLogger(__name__)
+
+
+def _as_decimal(value: object) -> Decimal | None:
+    """Return a Decimal, or None when the value is missing or unusable.
+
+    Floats are accepted only so older callers that already hold a float can
+    be compared. The comparison itself uses Decimal. Prices are not computed
+    with float arithmetic.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return value
+    if isinstance(value, int):
+        return Decimal(value)
+    if isinstance(value, float):
+        return Decimal(str(value))
+    if isinstance(value, str):
+        try:
+            return Decimal(value)
+        except InvalidOperation:
+            return None
+    return None
+
+
+def recommendation_is_eligible(
+    rec_data: dict,
+    max_increase: object,
+    max_decrease: object,
+    min_confidence: object,
+    require_above_price: object | None,
+) -> bool:
+    """True when one recommendation is inside the merchant's auto-approve rules.
+
+    Enough data means change percent, confidence, and current price are all
+    present. There is no separate data-completeness column. A change above
+    max_increase, or a decrease beyond max_decrease, is outside the range and
+    stays in review. A change equal to the max is inside.
+    """
+    change_percent = _as_decimal(rec_data.get("change_percent"))
+    confidence_score = _as_decimal(rec_data.get("confidence_score"))
+    current_price = _as_decimal(rec_data.get("current_price"))
+    max_increase_d = _as_decimal(max_increase)
+    max_decrease_d = _as_decimal(max_decrease)
+    min_confidence_d = _as_decimal(min_confidence)
+    require_above = _as_decimal(require_above_price) if require_above_price is not None else None
+
+    if (
+        change_percent is None
+        or confidence_score is None
+        or current_price is None
+        or max_increase_d is None
+        or max_decrease_d is None
+        or min_confidence_d is None
+    ):
+        logger.info("Auto-approval skipped: change, confidence, or current price is missing")
+        return False
+
+    if confidence_score < min_confidence_d:
+        logger.debug(
+            "Requires approval: confidence %s < threshold %s",
+            confidence_score,
+            min_confidence_d,
+        )
+        return False
+
+    if change_percent > 0 and change_percent > max_increase_d:
+        logger.debug(
+            "Requires approval: increase %s%% > threshold %s%%",
+            change_percent,
+            max_increase_d,
+        )
+        return False
+
+    if change_percent < 0 and abs(change_percent) > max_decrease_d:
+        logger.debug(
+            "Requires approval: decrease %s%% > threshold %s%%",
+            abs(change_percent),
+            max_decrease_d,
+        )
+        return False
+
+    if require_above is not None and current_price > require_above:
+        logger.debug(
+            "Requires approval: price %s > threshold %s",
+            current_price,
+            require_above,
+        )
+        return False
+
+    return True
 
 
 class AutoApprovalService:
@@ -43,8 +137,8 @@ class AutoApprovalService:
         # =====================================================================
         # Previously used self._get_settings() which returned None for new users,
         # causing auto-approval to silently skip all recommendations.
-        # Now uses SettingsService.get_or_create() which creates default settings
-        # (auto_approve_enabled=True) for new users.
+        # Now uses SettingsService.get_or_create(). New rows default
+        # auto_approve_enabled to False until the merchant opts in.
         # =====================================================================
         settings_service = SettingsService(self.db)
         settings = await settings_service.get_or_create(user_id)
@@ -53,13 +147,11 @@ class AutoApprovalService:
             logger.info(f"Auto-approve explicitly disabled for user {user_id}")
             return []
 
-        # Extract settings values upfront (avoid lazy loading issues)
-        max_increase = float(settings.auto_approve_max_increase)
-        max_decrease = float(settings.auto_approve_max_decrease)
-        min_confidence = float(settings.auto_approve_min_confidence)
-        require_above_price = (
-            float(settings.require_approval_above_price) if settings.require_approval_above_price else None
-        )
+        # Keep Decimal. Do not coerce prices or percents through float.
+        max_increase = settings.auto_approve_max_increase
+        max_decrease = settings.auto_approve_max_decrease
+        min_confidence = settings.auto_approve_min_confidence
+        require_above_price = settings.require_approval_above_price
 
         # Check blackout hours
         if self._in_blackout_period(settings):
@@ -81,13 +173,16 @@ class AutoApprovalService:
         if not pending:
             return []
 
-        # Extract recommendation data upfront to avoid greenlet issues
+        # Extract recommendation data upfront to avoid greenlet issues.
+        # Values stay Decimal. Missing numbers are skipped later, not coerced.
         recommendations_data = [
             {
                 "id": rec.id,
-                "change_percent": float(rec.change_percent),
-                "confidence_score": float(rec.confidence_score),
-                "current_price": float(rec.current_price),
+                "product_id": rec.product_id,
+                "change_percent": rec.change_percent,
+                "confidence_score": rec.confidence_score,
+                "current_price": rec.current_price,
+                "recommended_price": rec.recommended_price,
             }
             for rec in pending
         ]
@@ -106,10 +201,21 @@ class AutoApprovalService:
             # Check eligibility
             if not self._is_eligible(rec_data, max_increase, max_decrease, min_confidence, require_above_price):
                 logger.debug(
-                    f"Recommendation {rec_id} not eligible: "
-                    f"change={rec_data['change_percent']:.1f}%, "
-                    f"conf={rec_data['confidence_score']:.2f}"
+                    "Recommendation %s not eligible: change=%s, confidence=%s",
+                    rec_id,
+                    rec_data["change_percent"],
+                    rec_data["confidence_score"],
                 )
+                continue
+
+            if rec_data.get("recommended_price") is None:
+                logger.info("Skipping %s: recommended price is missing", rec_id)
+                continue
+
+            # Locked means auto_pricing_enabled is not True. No lock column exists.
+            product = await self.db.get(Product, rec_data["product_id"])
+            if product is None or product.auto_pricing_enabled is not True:
+                logger.info("Skipping %s: product is locked or missing", rec_id)
                 continue
 
             try:
@@ -128,34 +234,23 @@ class AutoApprovalService:
     def _is_eligible(
         self,
         rec_data: dict,
-        max_increase: float,
-        max_decrease: float,
-        min_confidence: float,
-        require_above_price: float | None,
+        max_increase: Decimal | float,
+        max_decrease: Decimal | float,
+        min_confidence: Decimal | float,
+        require_above_price: Decimal | float | None,
     ) -> bool:
         """
         Check if a recommendation is eligible for auto-approval.
 
         Uses plain Python values to avoid ORM lazy loading issues.
         """
-        change_percent = rec_data["change_percent"]
-        confidence_score = rec_data["confidence_score"]
-        current_price = rec_data["current_price"]
-
-        # Check confidence threshold
-        if confidence_score < min_confidence:
-            return False
-
-        # Check increase threshold
-        if change_percent > 0 and change_percent > max_increase:
-            return False
-
-        # Check decrease threshold
-        if change_percent < 0 and abs(change_percent) > max_decrease:
-            return False
-
-        # Check high-value product threshold
-        return not (require_above_price is not None and current_price > require_above_price)
+        return recommendation_is_eligible(
+            rec_data,
+            max_increase,
+            max_decrease,
+            min_confidence,
+            require_above_price,
+        )
 
     async def _check_daily_limit(self, user_id: UUID, settings: PricingSettings) -> bool:
         """Check if user has reached daily auto-change limit."""

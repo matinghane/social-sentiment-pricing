@@ -329,22 +329,29 @@ class ApprovalService:
 
         applied: list[PriceRecommendation] = []
 
+        from services.pricing.auto_approval_service import recommendation_is_eligible
+
         for rec in pending:
-            # Check confidence threshold
-            if float(rec.confidence_score) < float(settings.auto_approve_min_confidence):
-                logger.debug(
-                    f"Skipping {rec.id}: confidence {rec.confidence_score} "
-                    f"< threshold {settings.auto_approve_min_confidence}"
-                )
+            # Missing change, confidence, or current price is not enough data.
+            # A change above the merchant's max stays in review.
+            if rec.recommended_price is None or not recommendation_is_eligible(
+                {
+                    "change_percent": rec.change_percent,
+                    "confidence_score": rec.confidence_score,
+                    "current_price": rec.current_price,
+                },
+                settings.auto_approve_max_increase,
+                settings.auto_approve_max_decrease,
+                settings.auto_approve_min_confidence,
+                settings.require_approval_above_price,
+            ):
+                logger.debug("Skipping %s: outside range or missing data", rec.id)
                 continue
 
-            # Check change percent against increase/decrease limits
-            change = float(rec.change_percent)
-            if change > 0 and change > float(settings.auto_approve_max_increase):
-                logger.debug(f"Skipping {rec.id}: increase {change}% > max {settings.auto_approve_max_increase}%")
-                continue
-            if change < 0 and abs(change) > float(settings.auto_approve_max_decrease):
-                logger.debug(f"Skipping {rec.id}: decrease {abs(change)}% > max {settings.auto_approve_max_decrease}%")
+            # No lock column. auto_pricing_enabled False means the product is locked.
+            product = await self.db.get(Product, rec.product_id)
+            if product is None or product.auto_pricing_enabled is not True:
+                logger.info("Skipping %s: product is locked or missing", rec.id)
                 continue
 
             # Qualifies — try to auto-approve and apply
