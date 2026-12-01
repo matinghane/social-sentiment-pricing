@@ -6,7 +6,7 @@ Massa's words map as completed → idle and failed → error.
 There is no stored "completed with errors" status.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
@@ -18,6 +18,7 @@ from workers.tasks.sync_tasks import (
     _handle_sync_error,
     _orchestrate_sync,
 )
+from workers.tasks.sync_verification_tasks import _recover_stuck_syncs
 
 _INTEGRATION_ID = "11111111-1111-1111-1111-111111111111"
 _USER_ID = "22222222-2222-2222-2222-222222222222"
@@ -32,6 +33,14 @@ class _AsyncResultWithoutLinkError:
 def _scalars_first(obj):
     scalars = MagicMock()
     scalars.first.return_value = obj
+    result = MagicMock()
+    result.scalars.return_value = scalars
+    return result
+
+
+def _scalars_all(rows):
+    scalars = MagicMock()
+    scalars.all.return_value = rows
     result = MagicMock()
     result.scalars.return_value = scalars
     return result
@@ -172,3 +181,56 @@ class TestCursorFailureEndsSync:
         assert log.completed_at is not None
         assert log.error_details
         db.commit.assert_awaited()
+
+
+def _syncing_integration():
+    integration = _shopify_integration()
+    integration.sync_status = "syncing"
+    integration.store_url = "demo.myshopify.com"
+    return integration
+
+
+class TestStuckSyncWatchdog:
+    """The beat task already ends a sync whose open log is past 15 minutes."""
+
+    @pytest.mark.asyncio
+    async def test_open_log_past_deadline_marks_error_and_closes_log(self):
+        integration = _syncing_integration()
+        log = _open_log()
+        log.started_at = datetime.now(UTC) - timedelta(minutes=20)
+        maker, db = _session_maker(_scalars_all([integration]), _scalars_first(log))
+
+        with patch(
+            "workers.tasks.sync_verification_tasks.get_task_session_maker",
+            return_value=maker,
+        ):
+            result = await _recover_stuck_syncs()
+
+        assert result["recovered"] == 1
+        assert integration.sync_status == "error"
+        assert integration.error_message
+        assert log.success is False
+        assert log.completed_at is not None
+        assert log.error_details
+        db.commit.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_open_log_under_a_minute_is_left_alone(self):
+        integration = _syncing_integration()
+        log = _open_log()
+        log.started_at = datetime.now(UTC) - timedelta(minutes=1)
+        log.completed_at = None
+        maker, db = _session_maker(_scalars_all([integration]), _scalars_first(log))
+
+        with patch(
+            "workers.tasks.sync_verification_tasks.get_task_session_maker",
+            return_value=maker,
+        ):
+            result = await _recover_stuck_syncs()
+
+        assert result["recovered"] == 0
+        assert result["still_running"] == 1
+        assert integration.sync_status == "syncing"
+        assert log.completed_at is None
+        assert log.success is None
+        db.commit.assert_not_awaited()
