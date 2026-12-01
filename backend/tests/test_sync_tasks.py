@@ -6,6 +6,8 @@ Massa's words map as completed → idle and failed → error.
 There is no stored "completed with errors" status.
 """
 
+import importlib.util
+import os
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -19,7 +21,6 @@ from workers.tasks.sync_tasks import (
     _orchestrate_sync,
     _sync_chunk,
 )
-from workers.tasks.sync_verification_tasks import _recover_stuck_syncs
 
 _INTEGRATION_ID = "11111111-1111-1111-1111-111111111111"
 _USER_ID = "22222222-2222-2222-2222-222222222222"
@@ -191,6 +192,43 @@ def _syncing_integration():
     return integration
 
 
+_REAL_INTEGRATION = None
+
+
+def _real_integration_classes():
+    """Real Integration models, even if an earlier test left a fake on the module."""
+    global _REAL_INTEGRATION
+    if _REAL_INTEGRATION is not None:
+        return _REAL_INTEGRATION
+
+    import models.integration as current
+
+    integration = getattr(current, "Integration", None)
+    sync_log = getattr(current, "IntegrationSyncLog", None)
+    if integration is not None and hasattr(integration, "__table__"):
+        _REAL_INTEGRATION = SimpleNamespace(Integration=integration, IntegrationSyncLog=sync_log)
+        return _REAL_INTEGRATION
+
+    path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "models", "integration.py"))
+    spec = importlib.util.spec_from_file_location("_trial_real_integration", path)
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:
+        from sqlalchemy.exc import InvalidRequestError
+        from sqlmodel import SQLModel
+
+        if not isinstance(exc, InvalidRequestError):
+            raise
+        found = {mapper.class_.__name__: mapper.class_ for mapper in SQLModel._sa_registry.mappers}
+        module = SimpleNamespace(
+            Integration=found["Integration"],
+            IntegrationSyncLog=found["IntegrationSyncLog"],
+        )
+    _REAL_INTEGRATION = module
+    return module
+
+
 class TestStuckSyncWatchdog:
     """The beat task already ends a sync whose open log is past 15 minutes."""
 
@@ -200,12 +238,15 @@ class TestStuckSyncWatchdog:
         log = _open_log()
         log.started_at = datetime.now(UTC) - timedelta(minutes=20)
         maker, db = _session_maker(_scalars_all([integration]), _scalars_first(log))
+        import workers.tasks.sync_verification_tasks as watchdog
 
-        with patch(
-            "workers.tasks.sync_verification_tasks.get_task_session_maker",
-            return_value=maker,
+        real = _real_integration_classes()
+        with (
+            patch.object(watchdog, "Integration", real.Integration),
+            patch.object(watchdog, "IntegrationSyncLog", real.IntegrationSyncLog),
+            patch.object(watchdog, "get_task_session_maker", return_value=maker),
         ):
-            result = await _recover_stuck_syncs()
+            result = await watchdog._recover_stuck_syncs()
 
         assert result["recovered"] == 1
         assert integration.sync_status == "error"
@@ -222,12 +263,15 @@ class TestStuckSyncWatchdog:
         log.started_at = datetime.now(UTC) - timedelta(minutes=1)
         log.completed_at = None
         maker, db = _session_maker(_scalars_all([integration]), _scalars_first(log))
+        import workers.tasks.sync_verification_tasks as watchdog
 
-        with patch(
-            "workers.tasks.sync_verification_tasks.get_task_session_maker",
-            return_value=maker,
+        real = _real_integration_classes()
+        with (
+            patch.object(watchdog, "Integration", real.Integration),
+            patch.object(watchdog, "IntegrationSyncLog", real.IntegrationSyncLog),
+            patch.object(watchdog, "get_task_session_maker", return_value=maker),
         ):
-            result = await _recover_stuck_syncs()
+            result = await watchdog._recover_stuck_syncs()
 
         assert result["recovered"] == 0
         assert result["still_running"] == 1

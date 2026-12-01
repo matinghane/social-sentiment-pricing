@@ -5,6 +5,9 @@ Stored sync statuses stay idle / error / syncing.
 failed → error.
 """
 
+import importlib.util
+import os
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
@@ -14,13 +17,112 @@ from fastapi import HTTPException
 from kombu.exceptions import OperationalError
 from starlette.requests import Request
 
-from models.integration import IntegrationStatus, IntegrationSyncLog
 from schemas.integration import SyncTriggerRequest
 
-# Import trigger_sync inside the test. Importing api.v1.routes.integrations
-# at collection time loads oauth.py, which reads IntegrationStatus.DISCONNECTED.
-# Earlier test modules temporarily replace that enum with a fake that has no
-# DISCONNECTED, and collection then errors. The fakes are restored before tests run.
+
+def _status_enum():
+    from enum import StrEnum
+
+    return StrEnum(
+        "IntegrationStatus",
+        {
+            "ACTIVE": "active",
+            "ERROR": "error",
+            "PAUSED": "paused",
+            "DISCONNECTED": "disconnected",
+        },
+    )
+
+
+def _real_integration_module():
+    """Mapped integration models, even if a previous test left a fake."""
+    import models.integration as current
+
+    integration = getattr(current, "Integration", None)
+    status = getattr(current, "IntegrationStatus", None)
+    sync_log = getattr(current, "IntegrationSyncLog", None)
+    if (
+        integration is not None
+        and hasattr(integration, "__table__")
+        and status is not None
+        and hasattr(status, "ERROR")
+        and hasattr(status, "DISCONNECTED")
+        and sync_log is not None
+        and hasattr(sync_log, "__table__")
+    ):
+        return current
+
+    if integration is None or not hasattr(integration, "__table__") or sync_log is None or not hasattr(sync_log, "__table__"):
+        from sqlmodel import SQLModel
+
+        found = {mapper.class_.__name__: mapper.class_ for mapper in SQLModel._sa_registry.mappers}
+        if "Integration" in found and "IntegrationSyncLog" in found:
+            integration = found["Integration"]
+            sync_log = found["IntegrationSyncLog"]
+        else:
+            path = os.path.abspath(
+                os.path.join(os.path.dirname(__file__), "..", "models", "integration.py")
+            )
+            spec = importlib.util.spec_from_file_location("_trial_route_integration", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+    if status is None or not hasattr(status, "ERROR") or not hasattr(status, "DISCONNECTED"):
+        status = _status_enum()
+    return SimpleNamespace(Integration=integration, IntegrationStatus=status, IntegrationSyncLog=sync_log)
+
+
+def _load_trigger_sync():
+    """Load sync.py without importing the integrations package.
+
+    The package __init__ imports oauth.py, which reads
+    IntegrationStatus.DISCONNECTED. Other tests replace that enum with a
+    fake that has no DISCONNECTED member.
+    """
+    import models.integration as integration_models
+
+    saved = {
+        name: getattr(integration_models, name, None)
+        for name in ("Integration", "IntegrationStatus", "IntegrationSyncLog")
+    }
+    status = saved["IntegrationStatus"]
+    sync_log = saved["IntegrationSyncLog"]
+    needs_real = (
+        status is None
+        or not hasattr(status, "ERROR")
+        or sync_log is None
+        or not hasattr(sync_log, "__table__")
+    )
+    if needs_real:
+        real = _real_integration_module()
+        integration_models.Integration = real.Integration
+        integration_models.IntegrationStatus = real.IntegrationStatus
+        integration_models.IntegrationSyncLog = real.IntegrationSyncLog
+
+    route_path = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "api", "v1", "routes", "integrations", "sync.py")
+    )
+    spec = importlib.util.spec_from_file_location("_trial_sync_route", route_path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["_trial_sync_route"] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        if needs_real:
+            for name, value in saved.items():
+                if value is None:
+                    if hasattr(integration_models, name):
+                        delattr(integration_models, name)
+                else:
+                    setattr(integration_models, name, value)
+    return module.trigger_sync, module.IntegrationSyncLog, module.IntegrationStatus
+
+
+# Load while settings are still real. The autouse config mock replaces
+# core.config before each test, and importing this route then cannot build
+# the database engine or the encryption key.
+trigger_sync, IntegrationSyncLog, IntegrationStatus = _load_trigger_sync()
 
 
 def _request() -> Request:
@@ -64,8 +166,6 @@ class TestTriggerSyncDispatchFailure:
         db = AsyncMock()
         db.execute = AsyncMock(return_value=_scalars_first(integration))
         db.add = MagicMock(side_effect=added.append)
-
-        from api.v1.routes.integrations.sync import trigger_sync
 
         with patch(
             "workers.tasks.sync_tasks.sync_integration_products.apply_async",
