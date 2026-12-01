@@ -8,6 +8,7 @@ PATCHED (2025-01-07): Added refresh token support to prevent session timeouts.
 - New /auth/refresh endpoint to get new access token using refresh token
 """
 
+import logging
 from collections.abc import Callable
 from uuid import UUID
 
@@ -43,6 +44,9 @@ from schemas.auth import (
     TokenResponse,
     UserResponse,
 )
+from services.notification.email_service import EmailService
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -394,7 +398,10 @@ async def forgot_password(
 ):
     """
     Request a password reset token.
-    In production, this would send an email. For dev, it prints the token.
+
+    Active users are emailed the token. Every caller gets the same response
+    so the status does not reveal whether the address is registered.
+    The token is never logged or printed.
     """
     email = payload.email.lower()
     result = await session.execute(select(User).where(User.email == email))
@@ -410,11 +417,26 @@ async def forgot_password(
 
     reset_token = create_reset_token(str(user.id))
 
-    # TODO: In production, send this via email
-    print(f"\n{'=' * 50}")
-    print(f"PASSWORD RESET TOKEN FOR: {email}")
-    print(f"Token: {reset_token}")
-    print(f"{'=' * 50}\n")
+    # A failed send still returns the generic 200. Raising here would tell
+    # the caller that this address is registered. The token stays in the
+    # email body only — send_alert_email logs the recipient and message id,
+    # not the body, and the error line below names neither.
+    try:
+        email_result = await EmailService().send_alert_email(
+            to_email=email,
+            subject="Reset your password",
+            alert_title="Reset your password",
+            alert_message=(
+                "Use this link to reset your password. It expires in 30 minutes.\n\n"
+                f"{settings.FRONTEND_URL.rstrip('/')}/reset-password?token={reset_token}\n\n"
+                f"Reset token: {reset_token}"
+            ),
+        )
+    except Exception:
+        logger.exception("Password reset email could not be sent")
+    else:
+        if not email_result.success:
+            logger.error("Password reset email could not be sent")
 
     return {"message": "If that email exists, a reset link has been sent"}
 
