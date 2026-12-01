@@ -29,12 +29,12 @@ async def fetch_product_mentions(
     Queue a background task to fetch social mentions for a product.
     Returns a task_id to check status.
     """
-    result = await session.execute(
-        select(Product).where(Product.id == product_id, Product.user_id == current_user.id)
-    )
+    result = await session.execute(select(Product).where(Product.id == product_id))
     product = result.scalar_one_or_none()
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
+    if product.user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Not your product")
 
     task = fetch_for_product.delay(str(product_id))
 
