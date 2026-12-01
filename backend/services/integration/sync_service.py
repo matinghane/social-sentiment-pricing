@@ -320,34 +320,29 @@ class SyncService:
         """Run a product sync with timeout protection."""
         integration = await self._get_integration(integration_id, user_id)
 
-        # Step 1: Validate decryption — catches missing/sentinel tokens before
-        # setting sync_status = "syncing".
-        try:
-            access_token = decrypt_token(integration.access_token_encrypted)
-        except Exception as e:
-            logger.error(f"Token decryption failed for integration {integration_id}: {e}")
-            raise SyncError(f"Failed to decrypt store credentials: {e}")
-
-        # Step 2 (AP-002): Validate the token is still accepted by Shopify BEFORE
-        # setting sync_status = "syncing". A revoked token decrypts fine but
-        # returns 401 on the first API call. Without this check, the integration
-        # gets stuck in sync_status="syncing" until recover_stuck_syncs fires.
-        # With this check: status=ERROR, sync_status="idle", reconnect CTA shown.
+        # One token read. A bad token marks reconnect_required and stops
+        # the sync before any product fetch can report 0 products as success.
+        # sync_status is set back to idle here; it is not renamed.
         if integration.platform == EcommercePlatform.SHOPIFY:
-            service = self.get_service(integration.platform)
+            from .shopify_token import RECONNECT_MESSAGE, get_shopify_access_token
+
             try:
-                await service.validate_token_or_raise(
-                    store_url=integration.store_url,
-                    access_token=access_token,
-                    integration_id=str(integration_id),
-                )
-            except CredentialsInvalidError:
-                integration.status = IntegrationStatus.ERROR
-                integration.error_message = CredentialsInvalidError.DEFAULT_MESSAGE
+                await get_shopify_access_token(self.db, integration)
+            except CredentialsInvalidError as exc:
                 integration.sync_status = "idle"
                 self.db.add(integration)
                 await self.db.commit()
-                raise SyncError(CredentialsInvalidError.DEFAULT_MESSAGE)
+                raise SyncError(RECONNECT_MESSAGE) from exc
+        else:
+            try:
+                decrypt_token(integration.access_token_encrypted)
+            except Exception as e:
+                logger.error(
+                    "Token decryption failed for integration %s: %s",
+                    integration_id,
+                    e,
+                )
+                raise SyncError(f"Failed to decrypt store credentials: {e}") from e
 
         sync_log = await self._create_sync_log(integration, sync_type)
 

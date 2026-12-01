@@ -16,6 +16,7 @@ import {
   getStatusLabel,
   getStatusColor,
   getSyncStatusLabel,
+  storeNeedsReconnect,
   DEFAULT_WOOCOMMERCE_FORM,
   DEFAULT_SHOPIFY_FORM,
   DEFAULT_PRODUCT_LINK_FORM,
@@ -403,6 +404,16 @@ describe('validateAndCreateProductLink', () => {
 });
 
 describe('display helpers', () => {
+  describe('storeNeedsReconnect', () => {
+    it('is true only for the reconnect_required connection state', () => {
+      expect(storeNeedsReconnect('reconnect_required')).toBe(true);
+      expect(storeNeedsReconnect('active')).toBe(false);
+      expect(storeNeedsReconnect('idle')).toBe(false);
+      expect(storeNeedsReconnect('syncing')).toBe(false);
+      expect(storeNeedsReconnect('error')).toBe(false);
+    });
+  });
+
   describe('getStatusLabel', () => {
     it('returns correct labels', () => {
       expect(getStatusLabel('active')).toBe('Active');

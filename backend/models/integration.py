@@ -51,12 +51,17 @@ class EcommercePlatform(StrEnum):
 
 
 class IntegrationStatus(StrEnum):
-    """Connection status states - matches architecture doc"""
+    """Connection status states - matches architecture doc.
+
+    reconnect_required is a connection state. It is not a sync status.
+    sync_status stays idle / error / syncing.
+    """
 
     ACTIVE = "active"       # Successfully authenticated and working
     ERROR = "error"         # Auth failed or token expired
     PAUSED = "paused"       # User paused the integration
     DISCONNECTED = "disconnected"  # User disconnected
+    RECONNECT_REQUIRED = "reconnect_required"  # Stored token is unusable
 
 
 class Integration(SQLModel, table=True):

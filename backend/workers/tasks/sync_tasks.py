@@ -308,44 +308,37 @@ async def _orchestrate_sync_inner(
             return await _sync_single_pass(db, integration, integration_id, user_id)
 
         store_url = integration.store_url
-        access_token = decrypt_token(integration.access_token_encrypted)
 
-    from services.integration.shopify_service import ShopifyService
-
-    shopify = ShopifyService()
-
-    # AP-002: validate token before dispatching chord
-    try:
-        await shopify.validate_token_or_raise(
-            store_url=store_url,
-            access_token=access_token,
-            integration_id=integration_id,
+        from services.integration.shopify_service import ShopifyService
+        from services.integration.shopify_token import (
+            RECONNECT_MESSAGE,
+            get_shopify_access_token,
         )
-    except CredentialsInvalidError:
-        logger.warning(
-            "sync orchestrator: token invalid — marking ERROR, skipping chord dispatch",
-            integration_id=integration_id,
-        )
-        async with session_maker() as db:
-            from models.integration import Integration, IntegrationStatus
-            stmt = select(Integration).where(Integration.id == UUID(integration_id))
-            result = await db.execute(stmt)
-            integration = result.scalars().first()
-            if integration:
-                integration.status = IntegrationStatus.ERROR
-                integration.error_message = CredentialsInvalidError.DEFAULT_MESSAGE
-                integration.sync_status = "idle"
-                await _close_open_sync_log(
-                    db, integration_id, success=False,
-                    error_details=CredentialsInvalidError.DEFAULT_MESSAGE,
-                )
-                await db.commit()
-        return {
-            "success": False,
-            "error": CredentialsInvalidError.DEFAULT_MESSAGE,
-            "integration_id": integration_id,
-            "requires_reconnect": True,
-        }
+
+        shopify = ShopifyService()
+        try:
+            access_token = await get_shopify_access_token(
+                db, integration, shopify=shopify,
+            )
+        except CredentialsInvalidError:
+            logger.warning(
+                "sync orchestrator: token invalid — reconnect required, sync stopped",
+                integration_id=integration_id,
+            )
+            # Connection state is already reconnect_required. Keep sync_status
+            # as idle so this is not reported as a successful empty sync.
+            integration.sync_status = "idle"
+            await _close_open_sync_log(
+                db, integration_id, success=False,
+                error_details=RECONNECT_MESSAGE,
+            )
+            await db.commit()
+            return {
+                "success": False,
+                "error": RECONNECT_MESSAGE,
+                "integration_id": integration_id,
+                "requires_reconnect": True,
+            }
 
     cursors = await shopify.fetch_product_cursors(
         store_url=store_url,

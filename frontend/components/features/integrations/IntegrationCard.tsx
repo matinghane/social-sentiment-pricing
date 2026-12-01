@@ -23,6 +23,7 @@ import { useState, useEffect, useCallback, useMemo } from 'react';
 import Image from 'next/image';
 import { Trash2 } from 'lucide-react';
 import { Integration, PLATFORM_CONFIGS } from '@/types/integration';
+import { storeNeedsReconnect } from '@/lib/domain/integrations';
 import {
   useDisconnectIntegration,
   useTriggerSync,
@@ -123,6 +124,9 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
 
   // Check if this is a disconnected/invalid integration
   const isDisconnected = integration.status === 'disconnected';
+  const needsReconnect =
+    storeNeedsReconnect(integration.status) ||
+    (integration.status === 'error' && Boolean(integration.error_message));
 
   const handleSync = useCallback(() => {
     setSyncTimedOut(false);
@@ -150,6 +154,7 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
     error: 'bg-red-100 text-red-800',
     paused: 'bg-yellow-100 text-yellow-800',
     disconnected: 'bg-gray-100 text-gray-800',
+    reconnect_required: 'bg-red-100 text-red-800',
   };
 
   return (
@@ -237,11 +242,12 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
         </div>
       )}
 
-      {/* Error message */}
-      {integration.error_message && (
+      {(integration.error_message || needsReconnect) && (
         <div className="mt-3 rounded-md bg-red-50 p-3 space-y-2">
-          <p className="text-xs text-red-700">{integration.error_message}</p>
-          {integration.status === 'error' && (
+          <p className="text-xs text-red-700">
+            {integration.error_message || 'Stored credentials are invalid. Please reconnect.'}
+          </p>
+          {needsReconnect && (
             <button
               onClick={() =>
                 initOAuth.mutate({

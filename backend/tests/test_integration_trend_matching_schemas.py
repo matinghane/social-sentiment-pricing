@@ -84,7 +84,13 @@ class TestIntegrationEnums:
         assert {p.value for p in EcommercePlatform} == {"shopify", "woocommerce"}
 
     def test_statuses(self):
-        assert {s.value for s in IntegrationStatus} == {"active", "error", "paused", "disconnected"}
+        assert {s.value for s in IntegrationStatus} == {
+            "active",
+            "error",
+            "paused",
+            "disconnected",
+            "reconnect_required",
+        }
 
 
 # =====================================================================

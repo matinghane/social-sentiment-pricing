@@ -9,7 +9,7 @@
 
 export type EcommercePlatform = 'shopify' | 'woocommerce';
 
-export type IntegrationStatus = 'active' | 'error' | 'paused' | 'disconnected';
+export type IntegrationStatus = 'active' | 'error' | 'paused' | 'disconnected' | 'reconnect_required';
 
 export type SyncType = 'full' | 'incremental';
 

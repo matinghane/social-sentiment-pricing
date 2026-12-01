@@ -76,6 +76,7 @@ from schemas.integration import (
     WooCommerceConnectRequest,
 )
 from services.integration import ShopifyService, WebhookRegistrationService, WooCommerceService
+from services.integration.shop_domain import shopify_store_url_forms
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +85,11 @@ router = APIRouter()
 # Statuses that block a new OAuth init — only a fully ACTIVE integration
 # should prevent re-connection. ERROR and DISCONNECTED must be allowed
 # through so the merchant can reconnect without contacting support.
-_RECONNECTABLE_STATUSES = {IntegrationStatus.DISCONNECTED, IntegrationStatus.ERROR}
+_RECONNECTABLE_STATUSES = {
+    IntegrationStatus.DISCONNECTED,
+    IntegrationStatus.ERROR,
+    IntegrationStatus.RECONNECT_REQUIRED,
+}
 
 
 def get_ecommerce_service(platform: EcommercePlatform):
@@ -242,9 +247,11 @@ async def oauth_callback(
                 detail="Invalid OAuth state parameter",
             )
         # No state at all — App Store install path (Shopify doesn't send state)
+        # Match https://shop and bare shop so a reinstall updates the existing
+        # row and replaces its token, instead of inserting a second store.
         stmt = select(Integration).where(
             Integration.platform == EcommercePlatform.SHOPIFY,
-            Integration.store_url == shop,
+            Integration.store_url.in_(shopify_store_url_forms(shop)),
         )
         result = await db.execute(stmt)
         integration = result.scalars().first()

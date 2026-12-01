@@ -277,12 +277,17 @@ export function validateAndCreateProductLink(form: ProductLinkFormData):
 /**
  * Get human-readable status label
  */
+export function storeNeedsReconnect(status: string): boolean {
+  return status === 'reconnect_required';
+}
+
 export function getStatusLabel(status: string): string {
   const labels: Record<string, string> = {
     active: 'Active',
     error: 'Error',
     paused: 'Paused',
     disconnected: 'Disconnected',
+    reconnect_required: 'Reconnect required',
   };
   return labels[status] ?? status;
 }
@@ -296,6 +301,7 @@ export function getStatusColor(status: string): 'green' | 'red' | 'yellow' | 'gr
     error: 'red',
     paused: 'yellow',
     disconnected: 'gray',
+    reconnect_required: 'red',
   };
   return colors[status] ?? 'gray';
 }

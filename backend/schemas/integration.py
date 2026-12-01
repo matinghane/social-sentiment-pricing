@@ -30,6 +30,7 @@ class IntegrationStatus(StrEnum):
     ERROR = "error"
     PAUSED = "paused"
     DISCONNECTED = "disconnected"
+    RECONNECT_REQUIRED = "reconnect_required"
 
 
 # ==================== OAuth Schemas ====================
