@@ -1,0 +1,137 @@
+"""
+Tests for workers.tasks.sync_tasks exit paths.
+
+Stored sync statuses stay idle / error / syncing.
+Massa's words map as completed → idle and failed → error.
+There is no stored "completed with errors" status.
+"""
+
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import UUID
+
+import pytest
+
+from workers.tasks.sync_tasks import (
+    _handle_sync_error,
+    _orchestrate_sync,
+)
+
+_INTEGRATION_ID = "11111111-1111-1111-1111-111111111111"
+_USER_ID = "22222222-2222-2222-2222-222222222222"
+
+
+class _AsyncResultWithoutLinkError:
+    """Celery 5.6 AsyncResult has no link_error. MagicMock would hide that."""
+
+    id = "async-result-1"
+
+
+def _scalars_first(obj):
+    scalars = MagicMock()
+    scalars.first.return_value = obj
+    result = MagicMock()
+    result.scalars.return_value = scalars
+    return result
+
+
+def _session_maker(*execute_results):
+    db = AsyncMock()
+    db.add = MagicMock()
+    if len(execute_results) == 1:
+        db.execute = AsyncMock(return_value=execute_results[0])
+    else:
+        db.execute = AsyncMock(side_effect=list(execute_results))
+    session = AsyncMock()
+    session.__aenter__.return_value = db
+    session.__aexit__.return_value = False
+    return MagicMock(return_value=session), db
+
+
+def _shopify_integration():
+    return SimpleNamespace(
+        id=UUID(_INTEGRATION_ID),
+        user_id=UUID(_USER_ID),
+        platform="shopify",
+        store_url="demo.myshopify.com",
+        access_token_encrypted=b"encrypted",
+        sync_status="syncing",
+        status="active",
+        error_message=None,
+        last_error=None,
+        products_synced=0,
+        last_sync_at=None,
+    )
+
+
+def _open_log():
+    return SimpleNamespace(
+        success=None,
+        completed_at=None,
+        products_created=0,
+        products_updated=0,
+        products_deleted=0,
+        duration_seconds=None,
+        error_details=None,
+        started_at=datetime.now(UTC),
+    )
+
+
+class TestChordErrback:
+    @pytest.mark.asyncio
+    async def test_parallel_dispatch_attaches_errback_before_apply(self):
+        integration = _shopify_integration()
+        maker, _db = _session_maker(_scalars_first(integration))
+        shopify = MagicMock()
+        shopify.validate_token_or_raise = AsyncMock(return_value=None)
+        shopify.fetch_product_cursors = AsyncMock(return_value=[None, "cursor-b", "cursor-c"])
+        captured = {}
+
+        def _fake_chord(header):
+            def _apply(body):
+                captured["header"] = header
+                captured["callback"] = body
+                return _AsyncResultWithoutLinkError()
+
+            return _apply
+
+        with (
+            patch("workers.tasks.sync_tasks.get_task_session_maker", return_value=maker),
+            patch("workers.tasks.sync_tasks.decrypt_token", return_value="token"),
+            patch("workers.tasks.sync_tasks.chord", side_effect=_fake_chord),
+            patch("services.integration.shopify_service.ShopifyService", return_value=shopify),
+        ):
+            result = await _orchestrate_sync(MagicMock(), _INTEGRATION_ID, _USER_ID)
+
+        assert result["mode"] == "parallel"
+        assert result["chunks_dispatched"] == 3
+        errbacks = captured["callback"].options.get("link_error") or []
+        assert errbacks, "errback must be attached on the callback signature"
+        assert errbacks[0].task == "workers.tasks.sync_tasks.sync_integration_products_error"
+        assert not hasattr(_AsyncResultWithoutLinkError(), "link_error")
+
+    @pytest.mark.asyncio
+    async def test_error_handler_marks_error_and_closes_log(self):
+        """failed → stored status error. The handler closes the open sync log."""
+        integration = _shopify_integration()
+        log = _open_log()
+        maker, db = _session_maker(_scalars_first(integration), _scalars_first(log))
+
+        with patch("workers.tasks.sync_tasks.get_task_session_maker", return_value=maker):
+            await _handle_sync_error(
+                SimpleNamespace(id="task-1"),
+                RuntimeError("chunk exhausted retries"),
+                None,
+                _INTEGRATION_ID,
+                _USER_ID,
+            )
+
+        assert integration.sync_status == "error"
+        assert integration.error_message
+        assert "chunk exhausted retries" in integration.error_message
+        assert log.success is False
+        assert log.completed_at is not None
+        assert log.error_details
+        assert "Chord error" in log.error_details
+        db.commit.assert_awaited()

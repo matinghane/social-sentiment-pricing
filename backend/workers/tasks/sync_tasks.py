@@ -387,8 +387,12 @@ async def _orchestrate_sync_inner(
         user_id=user_id,
     )
 
-    workflow = chord(chunk_tasks)(callback)
-    workflow.link_error(error_callback)
+    # Attach the errback on the callback signature before the chord is
+    # applied. chord(...)(callback) returns an AsyncResult, and Celery 5.6
+    # AsyncResult has no link_error — calling it raises after the chunks
+    # are already dispatched, so the errback never runs.
+    callback.on_error(error_callback)
+    chord(chunk_tasks)(callback)
 
     return {
         "success": True,
