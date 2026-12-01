@@ -86,6 +86,10 @@ class SyncService:
     _services: dict[EcommercePlatform, EcommerceService] = {}
     SYNC_TIMEOUT_SECONDS = 300
     STUCK_SYNC_TIMEOUT_MINUTES = 15  # If syncing for longer than this, it's stuck
+    # Manual recover (POST /sync/recover). Above the 300s Celery hard limit so a
+    # task that is still running is not marked failed. Judged on the open sync
+    # log's started_at, not integration.updated_at.
+    MANUAL_RECOVER_AFTER_MINUTES = 6
 
     def __init__(self, db: AsyncSession):
         self.db = db
@@ -120,14 +124,12 @@ class SyncService:
         Returns:
             Number of integrations recovered
         """
-        cutoff = utc_now() - timedelta(minutes=self.STUCK_SYNC_TIMEOUT_MINUTES)
+        cutoff = utc_now() - timedelta(minutes=self.MANUAL_RECOVER_AFTER_MINUTES)
 
-        # FIX: Filter by cutoff in initial query to avoid loading integrations
-        # that just started syncing moments ago
-        stmt = select(Integration).where(
-            Integration.sync_status == "syncing",
-            Integration.updated_at < cutoff,
-        )
+        # Do not filter on integration.updated_at. Page commits and the health
+        # poll bump that column, so a sync that started 7 minutes ago can still
+        # look fresh. The open log's started_at is the clock that matters.
+        stmt = select(Integration).where(Integration.sync_status == "syncing")
         if user_id:
             stmt = stmt.where(Integration.user_id == user_id)
 
@@ -136,29 +138,28 @@ class SyncService:
 
         recovered = 0
         for integration in integrations:
-            # Check if there's a sync log that's been "in progress" too long
             log_stmt = (
                 select(IntegrationSyncLog)
                 .where(IntegrationSyncLog.integration_id == integration.id)
                 .where(IntegrationSyncLog.completed_at.is_(None))
-                .where(IntegrationSyncLog.started_at < cutoff)
                 .order_by(IntegrationSyncLog.started_at.desc())
                 .limit(1)
             )
             log_result = await self.db.execute(log_stmt)
-            stuck_log = log_result.scalars().first()
+            open_log = log_result.scalars().first()
 
-            if stuck_log:
+            if open_log and open_log.started_at < cutoff:
                 now = utc_now()
+                stuck_minutes = (now - open_log.started_at).total_seconds() / 60
 
-                stuck_log.success = False
-                stuck_log.error_details = (
-                    f"Sync timed out after {self.STUCK_SYNC_TIMEOUT_MINUTES} minutes "
+                open_log.success = False
+                open_log.error_details = (
+                    f"Sync timed out after {stuck_minutes:.1f} minutes "
                     f"(recovered by cleanup task at {now.isoformat()})"
                 )
-                stuck_log.completed_at = now
-                stuck_log.duration_seconds = (now - stuck_log.started_at).total_seconds()
-                self.db.add(stuck_log)
+                open_log.completed_at = now
+                open_log.duration_seconds = (now - open_log.started_at).total_seconds()
+                self.db.add(open_log)
 
                 integration.sync_status = "error"
                 integration.error_message = "Sync was interrupted. Please try again."
@@ -168,11 +169,13 @@ class SyncService:
                 logger.warning(
                     f"Recovered stuck sync for integration {integration.id} "
                     f"({integration.store_url}) - was syncing for "
-                    f"{(now - stuck_log.started_at).total_seconds():.0f} seconds"
+                    f"{(now - open_log.started_at).total_seconds():.0f} seconds"
                 )
+            elif open_log:
+                continue
             else:
-                # No stuck log found, but integration is still 'syncing' past cutoff.
-                # Could be a race condition or a log that was never created.
+                # No open log. A syncing row with no log, or only a completed
+                # log, is inconsistent. Mark it error so it does not stay syncing.
                 recent_log_stmt = (
                     select(IntegrationSyncLog)
                     .where(IntegrationSyncLog.integration_id == integration.id)

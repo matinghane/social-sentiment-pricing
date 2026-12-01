@@ -464,7 +464,7 @@ async def recover_stuck_sync(
     return {
         "recovered": recovered > 0,
         "message": f"Recovered {recovered} stuck sync(s)" if recovered > 0 else "No stuck syncs found to recover",
-        "sync_status": "error" if recovered > 0 else integration.sync_status,
+        "sync_status": integration.sync_status,
     }
 
 

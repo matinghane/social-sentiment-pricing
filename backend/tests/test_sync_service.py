@@ -632,6 +632,78 @@ class TestRecoverStuckSyncs:
         assert recovered == 0
 
 
+class TestManualRecoverUsesOpenLogStart:
+    """Manual recover judges the open log's started_at, not updated_at.
+
+    The UI used to call recover at 5 minutes while this required updated_at
+    older than 15. The window is about 6 minutes, above the 300s hard limit.
+    """
+
+    @staticmethod
+    def _execute(integ, log, filtered):
+        calls = {"n": 0}
+
+        async def execute(_stmt):
+            calls["n"] += 1
+            result = MagicMock()
+            scalars = MagicMock()
+            if calls["n"] == 1:
+                rows = [integ]
+                cutoff = filtered.get("cutoff")
+                if cutoff is not None and integ.updated_at >= cutoff:
+                    rows = []
+                scalars.all.return_value = rows
+            else:
+                scalars.first.return_value = log
+                scalars.all.return_value = []
+            result.scalars.return_value = scalars
+            return result
+
+        return execute
+
+    async def _run(self, started_minutes_ago: int, *, honor_updated_at_filter: bool):
+        svc, db = _make_service()
+        integ = _FakeIntegration(sync_status="syncing")
+        integ.updated_at = datetime.now(UTC)
+        log = _FakeSyncLog(
+            integration_id=integ.id,
+            started_at=datetime.now(UTC) - timedelta(minutes=started_minutes_ago),
+            completed_at=None,
+        )
+        filtered = {}
+
+        def tracking_lt(self, other):
+            if self is _FakeIntegration.updated_at:
+                filtered["cutoff"] = other
+            return MagicMock()
+
+        db.execute = self._execute(integ, log, filtered if honor_updated_at_filter else {})
+        with patch.object(_ColumnMock, "__lt__", tracking_lt):
+            recovered = await svc.recover_stuck_syncs()
+        return recovered, integ, log, db
+
+    @pytest.mark.asyncio
+    async def test_open_log_at_7min_with_fresh_updated_at_is_recovered(self):
+        recovered, integ, log, db = await self._run(7, honor_updated_at_filter=True)
+
+        assert recovered == 1
+        assert integ.sync_status == "error"
+        assert integ.error_message
+        assert log.success is False
+        assert log.completed_at is not None
+        assert log.error_details
+        db.commit.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_open_log_at_2min_is_not_recovered(self):
+        recovered, integ, log, db = await self._run(2, honor_updated_at_filter=False)
+
+        assert recovered == 0
+        assert integ.sync_status == "syncing"
+        assert log.completed_at is None
+        db.commit.assert_not_awaited()
+
+
 class TestBackgroundFunctions:
     @pytest.mark.asyncio
     async def test_run_product_sync(self):
