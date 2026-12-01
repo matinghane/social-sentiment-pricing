@@ -100,6 +100,10 @@ def _load_trigger_sync():
         integration_models.IntegrationStatus = real.IntegrationStatus
         integration_models.IntegrationSyncLog = real.IntegrationSyncLog
 
+    # Importing the route loads SyncService and binds whatever Integration
+    # class is installed at that moment. Drop the cached module so
+    # test_sync_service can import it again against the fakes it installs.
+    # This route keeps the class object it already loaded.
     route_path = os.path.abspath(
         os.path.join(os.path.dirname(__file__), "..", "api", "v1", "routes", "integrations", "sync.py")
     )
@@ -116,6 +120,11 @@ def _load_trigger_sync():
                         delattr(integration_models, name)
                 else:
                     setattr(integration_models, name, value)
+        sys.modules.pop("services.integration.sync_service", None)
+        package = sys.modules.get("services.integration")
+        if package is not None:
+            package.__dict__.pop("SyncService", None)
+            package.__dict__.pop("SyncTemporarilyUnavailable", None)
     return module.trigger_sync, module.IntegrationSyncLog, module.IntegrationStatus
 
 
