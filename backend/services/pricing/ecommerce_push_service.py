@@ -68,7 +68,7 @@ class EcommercePushService:
                 raise ValueError(f"Unsupported platform: {platform}")
         return self._services[platform]
 
-    async def push_price(self, product: Product) -> dict:
+    async def push_price(self, product: Product, write_key: str | None = None) -> dict:
         """
         Push price update to ALL connected e-commerce platforms.
 
@@ -104,7 +104,7 @@ class EcommercePushService:
             # Push to EACH active platform/variant link
             push_results = []
             for link in links:
-                single_result = await self._push_to_platform(product, link)
+                single_result = await self._push_to_platform(product, link, write_key=write_key)
                 push_results.append(single_result)
 
             # Flush link metadata updates (last_price_push_at, external_price)
@@ -179,7 +179,12 @@ class EcommercePushService:
                 "error_code": "EXCEPTION",
             }
 
-    async def _push_to_platform(self, product: Product, link: ProductIntegrationLink) -> dict:
+    async def _push_to_platform(
+        self,
+        product: Product,
+        link: ProductIntegrationLink,
+        write_key: str | None = None,
+    ) -> dict:
         """Push price update to a single e-commerce platform/variant link."""
         try:
             integration = await self.db.get(Integration, link.integration_id)
@@ -214,6 +219,7 @@ class EcommercePushService:
 
             # Absolute target price. Keep Decimal through to the Shopify client;
             # that client sends a decimal string. Do not convert to float first.
+            # write_key is the recommendation id when this push comes from an apply.
             amount = product.current_price
             if not isinstance(amount, Decimal):
                 amount = Decimal(str(amount))
@@ -221,6 +227,7 @@ class EcommercePushService:
                 external_product_id=link.external_product_id,
                 external_variant_id=link.external_variant_id,
                 new_price=amount,
+                write_key=write_key,
             )
 
             try:

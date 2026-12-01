@@ -177,7 +177,7 @@ class ApprovalService:
 
         # Push to e-commerce platform
         push_service = EcommercePushService(self.db)
-        platform_result = await push_service.push_price(product)
+        platform_result = await push_service.push_price(product, write_key=str(recommendation.id))
 
         if not platform_result.get("success"):
             product.current_price = old_price
@@ -188,7 +188,7 @@ class ApprovalService:
             error_code = platform_result.get("error_code", "PLATFORM_PUSH_FAILED")
             raise ApprovalError(error_msg, error_code)
 
-        # Update recommendation status
+        # Update recommendation status only after the push succeeds, same transaction.
         recommendation.status = RecommendationStatus.APPLIED
         recommendation.applied_at = datetime.now(UTC)
         recommendation.applied_to_platform = platform_result.get("platform")
@@ -283,7 +283,7 @@ class ApprovalService:
 
         # Step 3: Push to ALL active e-commerce platforms
         push_service = EcommercePushService(self.db)
-        platform_result = await push_service.push_price(product)
+        platform_result = await push_service.push_price(product, write_key=str(recommendation.id))
 
         # Step 4: Check push result BEFORE marking as Applied
         if not platform_result.get("success"):

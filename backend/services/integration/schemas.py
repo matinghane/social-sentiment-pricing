@@ -6,7 +6,30 @@ Data models and enums for e-commerce integrations.
 
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from enum import StrEnum
+
+_CENTS = Decimal("0.01")
+
+
+def money_amount(value: Decimal | int | str | float) -> Decimal:
+    """Absolute money as Decimal cents. Floats are converted through str, not binary math."""
+    if isinstance(value, bool) or value is None:
+        raise TypeError(f"price must be Decimal, int, or a decimal string, got {type(value).__name__}")
+    if isinstance(value, Decimal):
+        amount = value
+    elif isinstance(value, int):
+        amount = Decimal(value)
+    elif isinstance(value, str):
+        amount = Decimal(value)
+    else:
+        amount = Decimal(str(value))
+    return amount.quantize(_CENTS)
+
+
+def money_text(value: Decimal | int | str | float) -> str:
+    """Decimal string with fixed two places, for the wire."""
+    return format(money_amount(value), "f")
 
 # ==================== Enums ====================
 
@@ -91,12 +114,21 @@ class ProductSyncResult:
 
 @dataclass
 class PriceUpdateRequest:
-    """Request to update a product's price"""
+    """Request to update a product's price.
+
+    new_price is the absolute target, not a delta.
+    write_key is the recommendation id. Shopify's mutation has no idempotency
+    argument; callers use this key to recognize the same write.
+    """
 
     external_product_id: str
     external_variant_id: str | None = None
-    new_price: float = 0.0
+    new_price: Decimal = Decimal("0.00")
     compare_at_price: float | None = None
+    write_key: str | None = None
+
+    def __post_init__(self) -> None:
+        self.new_price = money_amount(self.new_price)
 
 
 @dataclass

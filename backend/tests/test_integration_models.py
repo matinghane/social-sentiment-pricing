@@ -7,6 +7,7 @@ Pure data models — no async, no DB.
 
 from dataclasses import fields
 from datetime import UTC, datetime
+from decimal import Decimal
 
 import pytest
 
@@ -276,8 +277,9 @@ class TestPriceUpdateRequest:
     def test_defaults(self):
         r = PriceUpdateRequest(external_product_id="p-1")
         assert r.external_variant_id is None
-        assert r.new_price == 0.0
+        assert r.new_price == Decimal("0.00")
         assert r.compare_at_price is None
+        assert r.write_key is None
 
     def test_full_construction(self):
         r = PriceUpdateRequest(
@@ -287,15 +289,15 @@ class TestPriceUpdateRequest:
             compare_at_price=39.99,
         )
         assert r.external_variant_id == "v-1"
-        assert r.new_price == 29.99
+        assert r.new_price == Decimal("29.99")
         assert r.compare_at_price == 39.99
 
     def test_field_count(self):
-        assert len(fields(PriceUpdateRequest)) == 4
+        assert len(fields(PriceUpdateRequest)) == 5
 
     def test_zero_price(self):
         r = PriceUpdateRequest(external_product_id="p-1", new_price=0.0)
-        assert r.new_price == 0.0
+        assert r.new_price == Decimal("0.00")
 
 
 # ──────────────────────────────────────────────

@@ -16,6 +16,7 @@ from .schemas import (
     OAuthResult,
     PriceUpdateRequest,
     PriceUpdateResponse,
+    PriceUpdateResult,
     ProductSyncResult,
     WebhookRegistration,
 )

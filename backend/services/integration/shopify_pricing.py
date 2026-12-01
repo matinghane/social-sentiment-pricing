@@ -69,8 +69,41 @@ def _money_str(value) -> str:
     return format(_money(value), "f")
 
 
+def _money_amount(value):
+    # Lazy import: some tests stub schemas before this module is first imported.
+    from .schemas import money_amount
+
+    return money_amount(value)
+
+
+def _money_text(value) -> str:
+    from .schemas import money_text
+
+    return money_text(value)
+
+
 class ShopifyPricingMixin:
     """Price update and verification for ShopifyService."""
+
+    def _variant_gid(self, variant_id: str) -> str:
+        """A variant id that is already a GID must not be wrapped twice."""
+        text = str(variant_id)
+        if text.startswith("gid://"):
+            return text
+        return self._gid("ProductVariant", text)
+
+    def _same_variant(self, left: str, right: str) -> bool:
+        return self._numeric_id(str(left)) == self._numeric_id(str(right))
+
+    def _find_variant(self, product, variant_id: str | None):
+        if not product or not product.variants:
+            return None
+        if not variant_id:
+            return product.variants[0]
+        for variant in product.variants:
+            if self._same_variant(variant.id, variant_id):
+                return variant
+        return None
 
     async def update_price(
         self,
@@ -192,7 +225,7 @@ class ShopifyPricingMixin:
                 access_token=access_token,
                 external_product_id=request.external_product_id,
                 variant_id=variant_id,
-                expected_price=request.new_price,
+                expected_price=target,
             )
 
             if not verification["success"]:
