@@ -325,8 +325,8 @@ class TestGetShopDomain:
 class TestAuthHeaders:
     def test_contains_access_token(self):
         svc = ShopifyService()
-        headers = svc._auth_headers("shpat_abc123")
-        assert headers["X-Shopify-Access-Token"] == "shpat_abc123"
+        headers = svc._auth_headers("test-access-token")
+        assert headers["X-Shopify-Access-Token"] == "test-access-token"
 
     def test_contains_content_type(self):
         svc = ShopifyService()

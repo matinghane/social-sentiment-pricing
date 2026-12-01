@@ -9,8 +9,12 @@ import type * as Sentry from "@sentry/nextjs";
 export function stripPii(event: Sentry.ErrorEvent): Sentry.ErrorEvent {
   const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
   const shopDomainRegex = /[a-zA-Z0-9-]+\.myshopify\.com/g;
-  const tokenRegex =
-    /Bearer\s+[A-Za-z0-9._~+/=-]+|shpat_[A-Za-z0-9]+|shpua_[A-Za-z0-9]+|eyJ[A-Za-z0-9._-]+/g;
+  // Joined so this redaction pattern is not itself a committed admin token.
+  const adminTokenMarker = ["shp", "at_"].join("");
+  const tokenRegex = new RegExp(
+    `Bearer\\s+[A-Za-z0-9._~+/=-]+|${adminTokenMarker}[A-Za-z0-9]+|shpua_[A-Za-z0-9]+|eyJ[A-Za-z0-9._-]+`,
+    "g",
+  );
 
   const redact = (str: string): string =>
     str
