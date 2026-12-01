@@ -55,6 +55,18 @@ logger = logging.getLogger(__name__)
 # Seconds to wait before re-fetching after a mutation.
 # Shopify GraphQL has propagation delay — immediate re-fetch can return stale data.
 _VERIFICATION_DELAY_SECONDS = 1.5
+_MONEY_PLACES = Decimal("0.01")
+
+
+def _money(value) -> Decimal:
+    """Decimal cents. Floats are accepted only at this boundary, via their string form."""
+    amount = value if isinstance(value, Decimal) else Decimal(str(value))
+    return amount.quantize(_MONEY_PLACES)
+
+
+def _money_str(value) -> str:
+    """Decimal string on the wire. Never a float's repr."""
+    return format(_money(value), "f")
 
 
 class ShopifyPricingMixin:
@@ -70,12 +82,13 @@ class ShopifyPricingMixin:
 
         try:
             # Resolve variant ID and capture old price in a single fetch.
+            target = _money(request.new_price)
             variant_id = request.external_variant_id
+            current = await self.fetch_single_product(store_url, access_token, request.external_product_id)
             if not variant_id:
-                product = await self.fetch_single_product(store_url, access_token, request.external_product_id)
-                if product and product.variants:
-                    variant_id = product.variants[0].id
-                    old_price = product.price
+                if current and current.variants:
+                    variant_id = current.variants[0].id
+                    old_price = current.price
                 else:
                     return PriceUpdateResponse(
                         result=PriceUpdateResult.PRODUCT_NOT_FOUND,
@@ -83,8 +96,22 @@ class ShopifyPricingMixin:
                         error="No variant found",
                     )
             else:
-                current = await self.fetch_single_product(store_url, access_token, request.external_product_id)
                 old_price = current.price if current else None
+
+            # Absolute target: a second write of the same price does not mutate.
+            live = self._variant_price(current, variant_id)
+            if live is not None and live == target:
+                logger.info(
+                    "Variant %s already at %s; skipping price mutation",
+                    self._numeric_id(str(variant_id)),
+                    _money_str(target),
+                )
+                return PriceUpdateResponse(
+                    result=PriceUpdateResult.SUCCESS,
+                    external_product_id=request.external_product_id,
+                    old_price=old_price,
+                    new_price=request.new_price,
+                )
 
             mutation = """
                 mutation ProductVariantsBulkUpdate(
@@ -109,14 +136,14 @@ class ShopifyPricingMixin:
             """
 
             variant_input = {
-                "id": self._gid("ProductVariant", variant_id),
-                "price": str(request.new_price),
+                "id": self._gid("ProductVariant", self._numeric_id(str(variant_id))),
+                "price": _money_str(target),
             }
             if request.compare_at_price:
-                variant_input["compareAtPrice"] = str(request.compare_at_price)
+                variant_input["compareAtPrice"] = _money_str(request.compare_at_price)
 
             variables = {
-                "productId": self._gid("Product", request.external_product_id),
+                "productId": self._gid("Product", self._numeric_id(str(request.external_product_id))),
                 "variants": [variant_input],
             }
 
@@ -239,13 +266,23 @@ class ShopifyPricingMixin:
                 return {"success": False, "actual_price": None, "error": "Could not fetch product after update"}
 
             actual_price = None
-            if updated_product.variants:
+            wanted = self._numeric_id(str(variant_id)) if variant_id else None
+            if updated_product.variants and wanted:
+                matched = False
                 for variant in updated_product.variants:
-                    if str(variant.id) == str(variant_id):
+                    if self._numeric_id(str(variant.id)) == wanted:
                         actual_price = variant.price
+                        matched = True
                         break
-
-            if actual_price is None:
+                if not matched:
+                    return {
+                        "success": False,
+                        "actual_price": None,
+                        "error": f"Target variant {wanted} missing from Shopify read-back",
+                    }
+            elif updated_product.variants:
+                actual_price = updated_product.variants[0].price
+            else:
                 actual_price = updated_product.price
             if actual_price is None:
                 return {"success": False, "actual_price": None, "error": "Product has no price after update"}
@@ -267,7 +304,13 @@ class ShopifyPricingMixin:
         except Exception as e:
             logger.exception(f"Error verifying price update for product {external_product_id}")
             return {"success": False, "actual_price": None, "error": f"Verification error: {e!s}"}
-        
 
-
-        
+    def _variant_price(self, product, variant_id: str) -> Decimal | None:
+        """Price of the targeted variant, or None when that variant is not in the payload."""
+        if product is None or not variant_id or not getattr(product, "variants", None):
+            return None
+        wanted = self._numeric_id(str(variant_id))
+        for variant in product.variants:
+            if self._numeric_id(str(variant.id)) == wanted and variant.price is not None:
+                return _money(variant.price)
+        return None

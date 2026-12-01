@@ -980,3 +980,163 @@ class TestHealthCheck:
 
             status = await svc.health_check("myshop.myshopify.com", "token")
             assert status == _FakeConnectionStatus.UNHEALTHY
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 217.05 / 217.06 — a price write is verified, and the same price is not sent twice
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def _variant(variant_id, price):
+    return _FakeExternalProductVariant(id=variant_id, title="Variant", price=price)
+
+
+def _product(price, variants):
+    return _FakeExternalProduct(id="123", title="Serum", price=price, variants=variants)
+
+
+def _mutation_body(user_errors=None, variant_price="59.99"):
+    return {
+        "data": {
+            "productVariantsBulkUpdate": {
+                "productVariants": [
+                    {"id": "gid://shopify/ProductVariant/222", "price": variant_price},
+                ],
+                "userErrors": user_errors or [],
+            }
+        }
+    }
+
+
+class TestVerifiedPriceWrite:
+    """Shopify price mutations: HTTP 200 is not success, and the same price is a no-op."""
+
+    def _service(self, product):
+        svc = ShopifyService()
+        svc.fetch_single_product = AsyncMock(return_value=product)
+        return svc
+
+    def _request(self, price="59.99", variant_id="gid://shopify/ProductVariant/222"):
+        from decimal import Decimal
+
+        return _FakePriceUpdateRequest(
+            external_product_id="123",
+            external_variant_id=variant_id,
+            new_price=Decimal(price),
+            compare_at_price=None,
+        )
+
+    @pytest.mark.asyncio
+    async def test_http_200_user_errors_are_not_a_successful_price_write(self):
+        svc = self._service(_product(Decimal("49.99"), [_variant("222", Decimal("49.99"))]))
+        body = _mutation_body(user_errors=[{"field": ["price"], "message": "Price is invalid", "code": "INVALID"}])
+
+        with patch("services.integration.shopify_pricing.RetryableClient") as mock_client:
+            rc = _FakeRetryableClient()
+            rc.post.return_value = _mock_httpx_response(body)
+            mock_client.return_value = rc
+            response = await svc.update_price("shop.myshopify.com", "token", self._request())
+
+        assert response.result == _FakePriceUpdateResult.FAILED
+        assert "invalid" in (response.error or "").lower()
+
+    @pytest.mark.asyncio
+    async def test_http_200_graphql_errors_are_not_a_successful_price_write(self):
+        svc = self._service(_product(Decimal("49.99"), [_variant("222", Decimal("49.99"))]))
+        body = {"errors": [{"message": "Throttled"}], "data": None}
+
+        with patch("services.integration.shopify_pricing.RetryableClient") as mock_client:
+            rc = _FakeRetryableClient()
+            rc.post.return_value = _mock_httpx_response(body)
+            mock_client.return_value = rc
+            response = await svc.update_price("shop.myshopify.com", "token", self._request())
+
+        assert response.result == _FakePriceUpdateResult.FAILED
+        assert response.result != _FakePriceUpdateResult.SUCCESS
+
+    @pytest.mark.asyncio
+    async def test_read_back_mismatch_is_not_success(self):
+        product = _product(Decimal("49.99"), [_variant("222", Decimal("49.99"))])
+        svc = self._service(product)
+
+        with (
+            patch("services.integration.shopify_pricing.RetryableClient") as mock_client,
+            patch("services.integration.shopify_pricing.asyncio.sleep", new=AsyncMock()),
+        ):
+            rc = _FakeRetryableClient()
+            rc.post.return_value = _mock_httpx_response(_mutation_body(variant_price="59.99"))
+            mock_client.return_value = rc
+            response = await svc.update_price("shop.myshopify.com", "token", self._request())
+
+        assert response.result == _FakePriceUpdateResult.FAILED
+        assert "verification" in (response.error or "").lower()
+
+    @pytest.mark.asyncio
+    async def test_read_back_uses_the_target_variant_not_a_different_one(self):
+        """A different variant already at the target must not confirm the write."""
+        product = _product(
+            Decimal("59.99"),
+            [
+                _variant("111", Decimal("59.99")),
+                _variant("222", Decimal("10.00")),
+            ],
+        )
+        svc = self._service(product)
+
+        with (
+            patch("services.integration.shopify_pricing.RetryableClient") as mock_client,
+            patch("services.integration.shopify_pricing.asyncio.sleep", new=AsyncMock()),
+        ):
+            rc = _FakeRetryableClient()
+            rc.post.return_value = _mock_httpx_response(_mutation_body())
+            mock_client.return_value = rc
+            response = await svc.update_price(
+                "shop.myshopify.com",
+                "token",
+                self._request(variant_id="gid://shopify/ProductVariant/222"),
+            )
+
+        assert response.result == _FakePriceUpdateResult.FAILED
+
+    @pytest.mark.asyncio
+    async def test_matching_read_back_is_success_and_sends_a_decimal_string(self):
+        product = _product(Decimal("49.99"), [_variant("222", Decimal("49.99"))])
+        updated = _product(Decimal("59.99"), [_variant("222", Decimal("59.99"))])
+        svc = ShopifyService()
+        svc.fetch_single_product = AsyncMock(side_effect=[product, updated])
+
+        with (
+            patch("services.integration.shopify_pricing.RetryableClient") as mock_client,
+            patch("services.integration.shopify_pricing.asyncio.sleep", new=AsyncMock()),
+        ):
+            rc = _FakeRetryableClient()
+            rc.post.return_value = _mock_httpx_response(_mutation_body())
+            mock_client.return_value = rc
+            response = await svc.update_price(
+                "shop.myshopify.com",
+                "token",
+                self._request(price="59.99", variant_id="gid://shopify/ProductVariant/222"),
+            )
+
+        assert response.result == _FakePriceUpdateResult.SUCCESS
+        payload = rc.post.call_args.kwargs["json"]
+        variant = payload["variables"]["variants"][0]
+        assert variant["price"] == "59.99"
+        assert variant["id"] == "gid://shopify/ProductVariant/222"
+
+    @pytest.mark.asyncio
+    async def test_same_absolute_price_does_not_send_another_mutation(self):
+        product = _product(Decimal("59.99"), [_variant("222", Decimal("59.99"))])
+        svc = self._service(product)
+
+        with (
+            patch("services.integration.shopify_pricing.RetryableClient") as mock_client,
+            patch("services.integration.shopify_pricing.asyncio.sleep", new=AsyncMock()),
+        ):
+            rc = _FakeRetryableClient()
+            rc.post.return_value = _mock_httpx_response(_mutation_body())
+            mock_client.return_value = rc
+            response = await svc.update_price("shop.myshopify.com", "token", self._request())
+
+        assert response.result == _FakePriceUpdateResult.SUCCESS
+        mock_client.assert_not_called()

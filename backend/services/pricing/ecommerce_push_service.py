@@ -28,6 +28,7 @@ BUG 5 — UNAUTHORIZED from shopify_pricing.py was mapped to generic
 
 import logging
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -40,11 +41,8 @@ from models.integration import (
     ProductIntegrationLink,
 )
 from models.product import Product
-from services.integration.base import (
-    EcommerceService,
-    PriceUpdateRequest,
-    PriceUpdateResult,
-)
+from services.integration.base import EcommerceService
+from services.integration.schemas import PriceUpdateRequest, PriceUpdateResult
 from services.integration.shopify_service import ShopifyService
 from services.integration.woocommerce_service import WooCommerceService
 
@@ -214,11 +212,15 @@ class EcommercePushService:
                     "error_code": "TOKEN_DECRYPT_FAILED",
                 }
 
-            # Build price update request (includes variant_id for variant-level targeting)
+            # Absolute target price. Keep Decimal through to the Shopify client;
+            # that client sends a decimal string. Do not convert to float first.
+            amount = product.current_price
+            if not isinstance(amount, Decimal):
+                amount = Decimal(str(amount))
             request = PriceUpdateRequest(
                 external_product_id=link.external_product_id,
                 external_variant_id=link.external_variant_id,
-                new_price=float(product.current_price),
+                new_price=amount,
             )
 
             try:

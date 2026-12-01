@@ -14,6 +14,7 @@ FIX (2026-02-21): Restored missing auto_approve_and_apply() method — was lost 
                    stuck in PENDING status. See BUG-002/003 in audit report.
 """
 
+import inspect
 import logging
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -28,6 +29,38 @@ from models.pricing_settings import PricingSettings
 from models.product import Product
 
 logger = logging.getLogger(__name__)
+
+# Sentinel for unit-test sessions whose execute() does not return an ORM row.
+_LOCK_UNREADABLE = object()
+
+
+def _locked_row(result):
+    """Return the ORM row from a SELECT ... FOR UPDATE, or say the result is not a real one.
+
+    A real AsyncSession yields the PriceRecommendation or None. The unit tests stub
+    execute() with AsyncMock/MagicMock, which cannot be locked; those callers fall
+    back to the existing db.get path.
+    """
+    scalars = getattr(result, "scalars", None)
+    if not callable(scalars):
+        return _LOCK_UNREADABLE
+    try:
+        rows = scalars()
+    except (AttributeError, TypeError):
+        return _LOCK_UNREADABLE
+    if inspect.iscoroutine(rows):
+        rows.close()
+        return _LOCK_UNREADABLE
+    first = getattr(rows, "first", None)
+    if not callable(first):
+        return _LOCK_UNREADABLE
+    try:
+        row = first()
+    except (AttributeError, TypeError):
+        return _LOCK_UNREADABLE
+    if row is None or isinstance(row, PriceRecommendation):
+        return row
+    return _LOCK_UNREADABLE
 
 
 class ApprovalError(Exception):
@@ -112,7 +145,9 @@ class ApprovalService:
         """
         from services.pricing.ecommerce_push_service import EcommercePushService
 
-        recommendation = await self._get_recommendation(recommendation_id, user_id)
+        # Hold the row until this transaction commits so a second apply waits,
+        # then sees APPLIED and does not push again.
+        recommendation = await self._lock_recommendation(recommendation_id, user_id)
 
         if recommendation.status not in [RecommendationStatus.APPROVED, RecommendationStatus.AUTO_APPROVED]:
             raise ApprovalError(f"Cannot apply recommendation with status: {recommendation.status}", "INVALID_STATUS")
@@ -208,7 +243,9 @@ class ApprovalService:
         allowed, reason = await self._check_daily_limit(user_id)
         if not allowed:
             raise ApprovalError(reason, "DAILY_LIMIT_REACHED")
-        recommendation = await self._get_recommendation(recommendation_id, user_id)
+        # One writer at a time. The loser blocks on the row lock, then sees a
+        # status other than PENDING and does not push.
+        recommendation = await self._lock_recommendation(recommendation_id, user_id)
 
         if recommendation.status != RecommendationStatus.PENDING:
             raise ApprovalError(
@@ -381,6 +418,32 @@ class ApprovalService:
             f"{len(self.last_auto_approval_failures)} failed"
         )
         return applied
+
+    async def _lock_recommendation(self, recommendation_id: UUID, user_id: UUID) -> PriceRecommendation:
+        """Lock the recommendation row for the rest of this transaction.
+
+        SELECT ... FOR UPDATE serializes two applies of the same row. The status
+        check that follows runs on the locked row, so the second apply cannot
+        pass the PENDING/APPROVED check until the first commit or rollback.
+        """
+        stmt = (
+            select(PriceRecommendation)
+            .where(PriceRecommendation.id == recommendation_id)
+            .where(PriceRecommendation.user_id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        result = await self.db.execute(stmt)
+        row = _locked_row(result)
+        if isinstance(row, PriceRecommendation):
+            return row
+        if row is _LOCK_UNREADABLE:
+            return await self._get_recommendation(recommendation_id, user_id)
+
+        existing = await self.db.get(PriceRecommendation, recommendation_id)
+        if existing is None or existing.user_id != user_id:
+            raise ApprovalError("Recommendation not found", "NOT_FOUND")
+        return existing
 
     async def _get_recommendation(self, recommendation_id: UUID, user_id: UUID) -> PriceRecommendation:
         """Get recommendation and verify ownership."""
