@@ -27,6 +27,10 @@ for _mod_name in (
         _stubs[_mod_name] = types.ModuleType(_mod_name)
         sys.modules[_mod_name] = _stubs[_mod_name]
 
+_sqlalchemy = sys.modules["sqlalchemy"]
+if not hasattr(_sqlalchemy, "func"):
+    _sqlalchemy.func = MagicMock()
+
 _sqlmodel = sys.modules["sqlmodel"]
 _sqlmodel.select = MagicMock()
 
@@ -109,6 +113,36 @@ class TestFindByExternalId:
 
         result = await repo.find_by_external_id(uuid4(), "nope")
         assert result is None
+
+    @pytest.mark.asyncio
+    async def test_lookup_includes_variant_id(self):
+        """Regression: upsert key is store + product + variant, not product alone."""
+        repo, db = _make_repo()
+        link = _FakeLink(id=uuid4(), external_product_id="ext-1", external_variant_id="var-2")
+        scalars = MagicMock()
+        scalars.first.return_value = link
+        result_mock = MagicMock()
+        result_mock.scalars.return_value = scalars
+        db.execute = AsyncMock(return_value=result_mock)
+
+        result = await repo.find_by_external_id(uuid4(), "ext-1", external_variant_id="var-2")
+        assert result is link
+        db.execute.assert_awaited_once()
+
+
+class TestFindAnyByExternalProduct:
+    @pytest.mark.asyncio
+    async def test_returns_sibling_without_variant_filter(self):
+        repo, db = _make_repo()
+        link = _FakeLink(id=uuid4(), external_product_id="ext-1", external_variant_id="var-1")
+        scalars = MagicMock()
+        scalars.first.return_value = link
+        result_mock = MagicMock()
+        result_mock.scalars.return_value = scalars
+        db.execute = AsyncMock(return_value=result_mock)
+
+        result = await repo.find_any_by_external_product(uuid4(), "ext-1")
+        assert result is link
 
 
 class TestFindActiveByIntegration:

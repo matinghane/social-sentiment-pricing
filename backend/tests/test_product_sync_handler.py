@@ -258,6 +258,49 @@ class TestUpsertProduct:
         assert c == 1
         assert u == 0
 
+    @pytest.mark.asyncio
+    async def test_creates_one_link_per_variant_never_collapses(self):
+        """Regression: multi-variant products must get one link row each."""
+        handler, _db, prod_repo, link_repo = _make_handler()
+        link_repo.find_by_external_id = AsyncMock(return_value=None)
+        sibling = MagicMock(product_id=uuid4())
+        # First create has no sibling; subsequent variants reuse it.
+        link_repo.find_any_by_external_product = AsyncMock(
+            side_effect=[None, sibling, sibling]
+        )
+        new_product = MagicMock(id=sibling.product_id)
+        prod_repo.create = AsyncMock(return_value=new_product)
+        link_repo.create = AsyncMock()
+
+        integration = _make_integration()
+        variants = [
+            MagicMock(id="var-1", sku="SKU-1", price=10.0, compare_at_price=None),
+            MagicMock(id="var-2", sku="SKU-2", price=12.0, compare_at_price=None),
+            MagicMock(id="var-3", sku="SKU-3", price=14.0, compare_at_price=None),
+        ]
+        ext = _FakeExternalProduct(id="ext-1", variants=variants)
+
+        c, u = await handler.upsert_product(integration, ext)
+
+        assert c == 1
+        assert u == 2
+        assert link_repo.create.await_count == 3
+        assert link_repo.find_by_external_id.await_count == 3
+        created_variant_ids = [
+            call.kwargs["external_variant_id"] for call in link_repo.create.await_args_list
+        ]
+        assert created_variant_ids == ["var-1", "var-2", "var-3"]
+        # Lookups must be keyed by variant — never a product-only collapse.
+        looked_up = []
+        for call in link_repo.find_by_external_id.await_args_list:
+            if "external_variant_id" in call.kwargs:
+                looked_up.append(call.kwargs["external_variant_id"])
+            elif len(call.args) > 2:
+                looked_up.append(call.args[2])
+            else:
+                looked_up.append(None)
+        assert looked_up == ["var-1", "var-2", "var-3"]
+
 
 class TestUpdateExisting:
     @pytest.mark.asyncio
