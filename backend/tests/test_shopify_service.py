@@ -708,6 +708,17 @@ class TestFetchProducts:
         assert result.has_more is False
 
     @pytest.mark.asyncio
+    async def test_missing_products_key_is_failure(self):
+        svc = ShopifyService()
+
+        with patch.object(svc, "_graphql", new=AsyncMock(return_value={})):
+            result = await svc.fetch_products("myshop.myshopify.com", "token")
+
+        assert result.success is False
+        assert result.error
+        assert "products" in result.error.lower()
+
+    @pytest.mark.asyncio
     async def test_graphql_error_returns_failure(self):
         svc = ShopifyService()
 

@@ -111,8 +111,14 @@ class ShopifyProductsMixin:
             async with RetryableClient(store_url, "shopify", self.retry_config, 30.0) as rc:
                 data = await self._graphql(rc, shop_domain, access_token, query)
 
-            edges = data.get("products", {}).get("edges", [])
-            page_info = data.get("products", {}).get("pageInfo", {})
+            products_block = data.get("products") if isinstance(data, dict) else None
+            if not isinstance(products_block, dict):
+                return ProductSyncResult(
+                    success=False,
+                    error="Shopify response did not include products",
+                )
+            edges = products_block.get("edges") or []
+            page_info = products_block.get("pageInfo") or {}
             products = [self._parse_graphql_product(e["node"]) for e in edges]
             next_cursor = edges[-1]["cursor"] if edges and page_info.get("hasNextPage") else None
 
