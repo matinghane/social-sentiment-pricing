@@ -6,6 +6,7 @@ Massa's words map as completed → idle and failed → error.
 There is no stored "completed with errors" status.
 """
 
+import sys
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -191,22 +192,39 @@ def _syncing_integration():
 
 
 def _mapped_pair():
-    """Integration and IntegrationSyncLog from the SQLAlchemy registry.
+    """Real Integration models after other tests have swapped in fakes.
 
-    Other tests replace models.integration.Integration with a fake. The
-    mapped classes stay in the registry.
+    The class objects stay in the SQLAlchemy registry of any model that was
+    mapped for real, even when models.integration.Integration is a fake and
+    the sqlmodel module itself has been replaced.
     """
-    from sqlmodel import SQLModel
+    from unittest.mock import Mock
 
-    integration = None
-    sync_log = None
-    for mapper in SQLModel._sa_registry.mappers:
-        cls = mapper.class_
-        table = getattr(cls, "__tablename__", None)
-        if table == "integrations":
-            integration = cls
-        elif table == "integration_sync_logs":
-            sync_log = cls
+    found = {}
+    seen_registries = []
+    for mod in list(sys.modules.values()):
+        if mod is None:
+            continue
+        for value in list(getattr(mod, "__dict__", {}).values()):
+            table = getattr(value, "__tablename__", None)
+            if table in ("integrations", "integration_sync_logs"):
+                found[table] = value
+            if not isinstance(table, str):
+                continue
+            registry = getattr(value, "_sa_registry", None)
+            if registry is None or registry in seen_registries or isinstance(registry, Mock):
+                continue
+            seen_registries.append(registry)
+            mappers = getattr(registry, "mappers", None)
+            if mappers is None or isinstance(mappers, Mock):
+                continue
+            for mapper in list(mappers):
+                cls = getattr(mapper, "class_", None)
+                mapped = getattr(cls, "__tablename__", None)
+                if mapped in ("integrations", "integration_sync_logs"):
+                    found[mapped] = cls
+    integration = found.get("integrations")
+    sync_log = found.get("integration_sync_logs")
     if integration is None or sync_log is None or not hasattr(integration, "sync_status"):
         raise RuntimeError("mapped integration models are not registered")
     return SimpleNamespace(Integration=integration, IntegrationSyncLog=sync_log)
