@@ -157,6 +157,13 @@ class TestInit:
         svc, db = _make_service()
         assert svc.db is db
 
+    def test_shopify_api_version_is_the_client_pin(self):
+        """AP-009: product push must not keep a second Admin API version string."""
+        from services.integration.shopify_service import ShopifyService
+
+        assert ProductSyncService.SHOPIFY_API_VERSION == "2026-10"
+        assert ProductSyncService.SHOPIFY_API_VERSION is ShopifyService.API_VERSION
+
 
 class TestGetUserActiveIntegration:
     @pytest.mark.asyncio

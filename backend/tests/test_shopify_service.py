@@ -282,7 +282,23 @@ class TestInit:
         assert svc.platform_name == "shopify"
 
     def test_api_version(self):
-        assert ShopifyService.API_VERSION == "2025-10"
+        from services.integration.shopify_api_version import SHOPIFY_ADMIN_API_VERSION
+
+        assert ShopifyService.API_VERSION is SHOPIFY_ADMIN_API_VERSION
+        assert ShopifyService.API_VERSION == "2026-10"
+
+    def test_admin_api_version_pinned_to_2026_10(self):
+        """AP-009: the GraphQL client, app TOML, and webhook URL share one pin."""
+        import tomllib
+        from pathlib import Path
+
+        assert ShopifyService.API_VERSION == "2026-10"
+        toml_path = Path(__file__).resolve().parents[2] / "shopify.app.toml"
+        with toml_path.open("rb") as handle:
+            toml_version = tomllib.load(handle)["webhooks"]["api_version"]
+        assert toml_version == ShopifyService.API_VERSION
+        url = ShopifyService()._graphql_url("myshop.myshopify.com")
+        assert url == "https://myshop.myshopify.com/admin/api/2026-10/graphql.json"
 
     def test_default_retry_config(self):
         svc = ShopifyService()
@@ -393,7 +409,7 @@ class TestGraphqlUrl:
     def test_builds_correct_url(self):
         svc = ShopifyService()
         url = svc._graphql_url("myshop.myshopify.com")
-        assert url == "https://myshop.myshopify.com/admin/api/2025-10/graphql.json"
+        assert url == "https://myshop.myshopify.com/admin/api/2026-10/graphql.json"
 
 
 class TestParseGraphqlProduct:
@@ -580,6 +596,36 @@ class TestParseDatetime:
         svc = ShopifyService()
         result = svc._parse_datetime("2024-01-15T10:30:00Z")
         assert result.tzinfo is not None
+
+
+class TestWebhookRegistrationVersion:
+    """Webhook registration must post to the same pinned Admin API version."""
+
+    @pytest.mark.asyncio
+    async def test_register_webhooks_posts_pinned_version(self):
+        svc = ShopifyService()
+        mock_rc = _FakeRetryableClient()
+        mock_rc.post.return_value = _mock_httpx_response(
+            {
+                "data": {
+                    "webhookSubscriptionCreate": {
+                        "webhookSubscription": {"id": "gid://shopify/WebhookSubscription/9"},
+                        "userErrors": [],
+                    }
+                }
+            }
+        )
+
+        with patch("services.integration.shopify_webhooks.RetryableClient", return_value=mock_rc):
+            results = await svc.register_webhooks(
+                "myshop.myshopify.com",
+                "shpat_test",
+                "https://example.test/hook",
+            )
+
+        url = mock_rc.post.await_args.args[0]
+        assert url == "https://myshop.myshopify.com/admin/api/2026-10/graphql.json"
+        assert results[0].success is True
 
 
 class TestVerifyWebhookSignature:
@@ -775,7 +821,7 @@ class TestFetchSingleProduct:
 
 
 class TestFetchProductSalesData:
-    """Tests for ShopifyOrdersMixin.fetch_product_sales_data (GraphQL 2025-10)."""
+    """Tests for ShopifyOrdersMixin.fetch_product_sales_data (pinned GraphQL Admin API)."""
 
     def _orders_response(self, line_items, has_next=False, cursor="cur1"):
         """Build a minimal GraphQL orders response for one order."""

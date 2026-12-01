@@ -35,6 +35,7 @@ from models.integration import (
     ProductIntegrationLink,
 )
 from models.product import Product
+from services.integration.shopify_api_version import SHOPIFY_ADMIN_API_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -50,8 +51,8 @@ class ProductSyncService:
     4. Create ProductIntegrationLink to enable price sync
     """
 
-    # Shopify GraphQL API version (must match shopify_service.py)
-    SHOPIFY_API_VERSION = "2025-10"
+    # Same object as ShopifyService.API_VERSION. Do not copy the version string.
+    SHOPIFY_API_VERSION = SHOPIFY_ADMIN_API_VERSION
 
     def __init__(self, db: AsyncSession):
         self.db = db
@@ -228,7 +229,7 @@ class ProductSyncService:
         Push product to Shopify via GraphQL Admin API.
 
         MIGRATED from: POST /admin/api/2024-01/products.json (REST)
-        MIGRATED to:   POST /admin/api/2025-10/graphql.json (productCreate mutation)
+        MIGRATED to:   GraphQL productCreate at SHOPIFY_API_VERSION
         """
         from services.integration.http_client import RetryableClient
 

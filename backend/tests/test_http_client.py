@@ -9,6 +9,7 @@ Covers:
 - Convenience methods: get, post, put, delete
 """
 
+import logging
 import os
 import sys
 from types import ModuleType
@@ -339,6 +340,95 @@ class TestDoRequestWithRetry:
                 assert call_kwargs.kwargs.get("config") is rc.retry_config
                 assert call_kwargs.kwargs.get("operation_name") == "my_op"
                 assert result == "retry_result"
+
+
+class TestShopifyApiVersionHeader:
+    """AP-009: log X-Shopify-API-Version and alert when Shopify serves another version."""
+
+    def setup_method(self):
+        _rate_limit_tracker.wait_if_needed.reset_mock()
+        _rate_limit_tracker.update_from_response.reset_mock()
+        _rate_limit_tracker.mark_rate_limited.reset_mock()
+
+    async def _post_admin(self, rc, url, response):
+        rc._client = AsyncMock()
+        rc._client.request = AsyncMock(return_value=response)
+
+        async def run_callback(fn, config=None, operation_name=None):
+            return await fn()
+
+        with patch("services.integration.http_client.rate_limit_tracker", _rate_limit_tracker):
+            with patch("services.integration.http_client.execute_with_retry", new_callable=AsyncMock) as mock_ewr:
+                mock_ewr.side_effect = run_callback
+                return await rc._do_request_with_retry("POST", url, "shopify_graphql")
+
+    @pytest.mark.asyncio
+    async def test_logs_header_and_alerts_when_version_differs(self, caplog):
+        shop = "mismatch-shop.myshopify.com"
+        rc = RetryableClient(shop, "shopify", use_circuit_breaker=False)
+        url = f"https://{shop}/admin/api/2026-10/graphql.json"
+        alert = AsyncMock()
+
+        with patch("core.alerting.alert_error", alert):
+            with caplog.at_level(logging.INFO):
+                first = await self._post_admin(
+                    rc, url, _make_response(200, headers={"X-Shopify-API-Version": "2025-07"})
+                )
+                second = await self._post_admin(
+                    rc, url, _make_response(200, headers={"X-Shopify-API-Version": "2025-07"})
+                )
+
+        assert first.status_code == 200
+        assert second.status_code == 200
+        assert "X-Shopify-API-Version" in caplog.text
+        assert "2025-07" in caplog.text
+        assert "2026-10" in caplog.text
+        alert.assert_awaited()
+        assert alert.await_count == 1
+        assert alert.await_args.kwargs["fields"]["responded"] == "2025-07"
+        assert alert.await_args.kwargs["fields"]["pinned"] == "2026-10"
+
+    @pytest.mark.asyncio
+    async def test_matching_header_is_logged_without_alert(self, caplog):
+        shop = "match-shop.myshopify.com"
+        rc = RetryableClient(shop, "shopify", use_circuit_breaker=False)
+        url = f"https://{shop}/admin/api/2026-10/graphql.json"
+        alert = AsyncMock()
+
+        with patch("core.alerting.alert_error", alert):
+            with caplog.at_level(logging.INFO):
+                await self._post_admin(rc, url, _make_response(200, headers={"X-Shopify-API-Version": "2026-10"}))
+
+        assert "X-Shopify-API-Version" in caplog.text
+        assert "2026-10" in caplog.text
+        alert.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_missing_header_is_logged_loudly(self, caplog):
+        shop = "missing-shop.myshopify.com"
+        rc = RetryableClient(shop, "shopify", use_circuit_breaker=False)
+        url = f"https://{shop}/admin/api/2026-10/graphql.json"
+        alert = AsyncMock()
+
+        with patch("core.alerting.alert_error", alert):
+            with caplog.at_level(logging.DEBUG):
+                await self._post_admin(rc, url, _make_response(200, headers={}))
+
+        assert any(
+            record.levelno >= logging.ERROR and "X-Shopify-API-Version" in record.message for record in caplog.records
+        )
+        alert.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_woocommerce_request_ignores_shopify_version_header(self, caplog):
+        rc = RetryableClient("https://store.example", "woocommerce", use_circuit_breaker=False)
+        with caplog.at_level(logging.DEBUG):
+            await self._post_admin(
+                rc,
+                "https://store.example/wp-json/wc/v3/products",
+                _make_response(200, headers={"X-Shopify-API-Version": "2024-01"}),
+            )
+        assert "X-Shopify-API-Version" not in caplog.text
 
 
 class TestConvenienceMethods:

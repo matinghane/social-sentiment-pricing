@@ -54,8 +54,8 @@ class ShopifyOrdersMixin:
         shop_domain = self._get_shop_domain(store_url)
         product_gid = self._gid("Product", external_product_id)
 
-        # Shopify GraphQL orders filter syntax (API version 2025-10).
-        # https://shopify.dev/docs/api/admin-graphql/2025-10/queries/orders
+        # Shopify GraphQL orders filter syntax (pinned Admin API version).
+        # https://shopify.dev/docs/api/admin-graphql/latest/queries/orders
         query_filter = f"created_at:>='{created_at_min}' AND created_at:<='{created_at_max}'"
 
         query = """

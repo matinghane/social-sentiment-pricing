@@ -58,6 +58,7 @@ from .exceptions import CredentialsInvalidError, RateLimitedError
 from .http_client import RetryableClient
 from .retry import RetryConfig, execute_with_retry
 from .schemas import ConnectionStatus, OAuthResult
+from .shopify_api_version import SHOPIFY_ADMIN_API_VERSION
 from .shopify_orders import ShopifyOrdersMixin
 from .shopify_pricing import ShopifyPricingMixin
 from .shopify_products import ShopifyProductsMixin
@@ -88,7 +89,7 @@ class ShopifyService(
     - Webhooks:  register_webhooks, unregister_webhooks, verify_webhook_signature
     """
 
-    API_VERSION = "2025-10"
+    API_VERSION = SHOPIFY_ADMIN_API_VERSION
     REQUIRED_SCOPES = ["read_products", "write_products", "read_orders"]
     WEBHOOK_TOPICS = [
         "products/create",

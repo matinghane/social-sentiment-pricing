@@ -4,7 +4,7 @@
 
 Shopify Products Mixin - Product fetching and parsing.
 
-All product data fetched via Shopify GraphQL Admin API 2025-10 —
+All product data fetched via the pinned Shopify GraphQL Admin API version —
 REST /products.json is NOT used here.
 
 Methods:

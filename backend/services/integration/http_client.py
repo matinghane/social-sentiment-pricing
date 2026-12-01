@@ -9,6 +9,7 @@ import httpx
 from .circuit_breaker import CircuitBreaker, circuit_breaker_registry
 from .rate_limit import rate_limit_tracker
 from .retry import DEFAULT_RETRY_CONFIG, RetryConfig, execute_with_retry
+from .shopify_api_version import note_shopify_api_version
 
 
 class RetryableClient:
@@ -62,6 +63,9 @@ class RetryableClient:
 
         async def _do_request():
             response = await self._client.request(method, url, **kwargs)
+
+            if self.platform == "shopify" and "/admin/api/" in url:
+                await note_shopify_api_version(response.headers, shop=self.store_url)
 
             await rate_limit_tracker.update_from_response(self.store_url, dict(response.headers), self.platform)
 

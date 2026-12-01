@@ -1,7 +1,7 @@
 """
 Shopify Webhooks Mixin - Webhook lifecycle management.
 
-All Shopify Admin API calls use GraphQL Admin API version 2025-10.
+All Shopify Admin API calls use the pinned version on ShopifyService.API_VERSION.
 No REST Admin API calls are made in this module.
 
 Methods:
