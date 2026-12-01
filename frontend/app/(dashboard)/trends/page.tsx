@@ -18,6 +18,7 @@ import type {
   MarketData,
   ThoughtType,
 } from "@/components/features/trends/market/types";
+import { apiFetch } from "@/lib/api/client";
 
 interface AgentOutput {
   agent: TrendAgent;
@@ -63,7 +64,6 @@ export default function MarketTrendsPage() {
     abortRef.current = new AbortController();
 
     try {
-      const baseUrl = process.env.NEXT_PUBLIC_API_URL || "";
       let response: Response;
 
       if (imageFile) {
@@ -73,25 +73,20 @@ export default function MarketTrendsPage() {
         formData.append("simulate_trend", simulateTrend);
         formData.append("image", imageFile);
 
-        response = await fetch(`${baseUrl}/api/v1/trends-visual/analyze/stream`, {
+        response = await apiFetch("/api/v1/trends-visual/analyze/stream", {
           method: "POST",
           body: formData,
-          credentials: "include",
           signal: abortRef.current.signal,
         });
       } else {
-        const params = new URLSearchParams({
-          product,
-          category,
-          simulate_trend: simulateTrend,
+        response = await apiFetch("/api/v1/trends-visual/analyze/stream", {
+          params: {
+            product,
+            category,
+            simulate_trend: simulateTrend,
+          },
+          signal: abortRef.current.signal,
         });
-        response = await fetch(
-          `${baseUrl}/api/v1/trends-visual/analyze/stream?${params}`,
-          {
-            credentials: "include",
-            signal: abortRef.current.signal,
-          }
-        );
       }
 
       const reader = response.body?.getReader();

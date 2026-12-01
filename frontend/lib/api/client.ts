@@ -364,4 +364,43 @@ export const api = {
     apiClient<T>(endpoint, { method: 'DELETE' }),
 };
 
+/**
+ * Raw Response fetch with the same auth headers as apiClient
+ * (credentials: include + optional Shopify Bearer). Use for streams /
+ * binary / FormData where JSON parsing is not wanted.
+ */
+interface RawRequestOptions {
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  body?: BodyInit | null;
+  headers?: Record<string, string>;
+  params?: Record<string, string | number | boolean | undefined>;
+  signal?: AbortSignal;
+}
+
+export async function apiFetch(
+  endpoint: string,
+  options: RawRequestOptions = {}
+): Promise<Response> {
+  const { method = 'GET', body = null, headers = {}, params, signal } = options;
+
+  const queryString = buildQueryString(params);
+  const url = `${getApiBaseUrl()}${endpoint}${queryString}`;
+  const bearer = getBearerToken();
+  const isFormData = typeof FormData !== 'undefined' && body instanceof FormData;
+
+  return fetch(url, {
+    method,
+    cache: 'no-store',
+    credentials: 'include',
+    signal,
+    headers: {
+      // Let the browser set multipart boundary for FormData.
+      ...(!isFormData && body != null ? { 'Content-Type': 'application/json' } : {}),
+      ...(bearer && { Authorization: `Bearer ${bearer}` }),
+      ...headers,
+    },
+    body,
+  });
+}
+
 
