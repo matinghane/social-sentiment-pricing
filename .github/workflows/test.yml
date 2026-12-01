@@ -104,10 +104,8 @@ jobs:
       # AP-020: Corrected SHOPIFY_CLIENT_ID/SECRET (was SHOPIFY_API_KEY/SECRET)
       SHOPIFY_CLIENT_ID: "test-shopify-client-id"
       SHOPIFY_CLIENT_SECRET: "test-shopify-client-secret"
-      # AP-020: ENCRYPTION_KEY must be a valid Fernet key stored as a repo secret.
-      # Add CI_ENCRYPTION_KEY to GitHub repo secrets:
-      #   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-      ENCRYPTION_KEY: ${{ secrets.CI_ENCRYPTION_KEY }}
+      # ENCRYPTION_KEY is set by the "Set ENCRYPTION_KEY" step (GITHUB_ENV).
+      # Do not set it here — a job-level value overrides GITHUB_ENV.
 
     steps:
       - name: Checkout code
@@ -131,6 +129,23 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install pytest pytest-asyncio pytest-cov
+
+      # AP-001: Same fallback as ci.yml. An empty CI_ENCRYPTION_KEY must not
+      # reach config.py. Use the secret when set; otherwise generate a
+      # throwaway Fernet key, mask it, and export via GITHUB_ENV.
+      - name: Set ENCRYPTION_KEY
+        env:
+          CI_ENCRYPTION_KEY: ${{ secrets.CI_ENCRYPTION_KEY }}
+        run: |
+          if [ -n "$CI_ENCRYPTION_KEY" ]; then
+            KEY="$CI_ENCRYPTION_KEY"
+            echo "Using CI_ENCRYPTION_KEY from secrets."
+          else
+            KEY=$(python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+            echo "CI_ENCRYPTION_KEY is empty; generated a throwaway Fernet key."
+          fi
+          echo "::add-mask::$KEY"
+          echo "ENCRYPTION_KEY=$KEY" >> "$GITHUB_ENV"
 
       - name: Run full test suite
         run: |

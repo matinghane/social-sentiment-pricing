@@ -58,6 +58,24 @@ jobs:
           pip install -r requirements.txt
           pip install pytest pytest-asyncio pytest-cov httpx ruff
 
+      # AP-001: Fork PRs do not receive secrets, so CI_ENCRYPTION_KEY is empty
+      # and config.py refuses to start. Use the secret when it is set; otherwise
+      # generate a throwaway Fernet key. Mask it and export via GITHUB_ENV.
+      # Do not also set ENCRYPTION_KEY in a step env block — that overrides this.
+      - name: Set ENCRYPTION_KEY
+        env:
+          CI_ENCRYPTION_KEY: ${{ secrets.CI_ENCRYPTION_KEY }}
+        run: |
+          if [ -n "$CI_ENCRYPTION_KEY" ]; then
+            KEY="$CI_ENCRYPTION_KEY"
+            echo "Using CI_ENCRYPTION_KEY from secrets."
+          else
+            KEY=$(python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+            echo "CI_ENCRYPTION_KEY is empty; generated a throwaway Fernet key."
+          fi
+          echo "::add-mask::$KEY"
+          echo "ENCRYPTION_KEY=$KEY" >> "$GITHUB_ENV"
+
       - name: Ruff lint
         run: |
           cd backend
@@ -70,9 +88,7 @@ jobs:
           REDIS_URL: redis://localhost:6379/0
           # AP-020: JWT_SECRET_KEY must be 32+ chars (validated at startup)
           JWT_SECRET_KEY: test-jwt-secret-key-minimum-32-chars
-          # AP-020: ENCRYPTION_KEY must be a valid Fernet key, not a hex string.
-          # Generated with: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-          ENCRYPTION_KEY: ${{ secrets.CI_ENCRYPTION_KEY }}
+          # ENCRYPTION_KEY comes from the "Set ENCRYPTION_KEY" step (GITHUB_ENV).
           ENVIRONMENT: test
           OPENAI_API_KEY: sk-test-fake
           GEMINI_API_KEY: test-fake
@@ -89,7 +105,7 @@ jobs:
           DATABASE_URL: postgresql://test_user:test_password@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379/0
           JWT_SECRET_KEY: test-jwt-secret-key-minimum-32-chars
-          ENCRYPTION_KEY: ${{ secrets.CI_ENCRYPTION_KEY }}
+          # ENCRYPTION_KEY comes from the "Set ENCRYPTION_KEY" step (GITHUB_ENV).
           ENVIRONMENT: test
           OPENAI_API_KEY: sk-test-fake
           GEMINI_API_KEY: test-fake
