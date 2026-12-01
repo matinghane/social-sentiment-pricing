@@ -14,9 +14,13 @@ from fastapi import HTTPException
 from kombu.exceptions import OperationalError
 from starlette.requests import Request
 
-from api.v1.routes.integrations.sync import trigger_sync
 from models.integration import IntegrationStatus, IntegrationSyncLog
 from schemas.integration import SyncTriggerRequest
+
+# Import trigger_sync inside the test. Importing api.v1.routes.integrations
+# at collection time loads oauth.py, which reads IntegrationStatus.DISCONNECTED.
+# Earlier test modules temporarily replace that enum with a fake that has no
+# DISCONNECTED, and collection then errors. The fakes are restored before tests run.
 
 
 def _request() -> Request:
@@ -60,6 +64,8 @@ class TestTriggerSyncDispatchFailure:
         db = AsyncMock()
         db.execute = AsyncMock(return_value=_scalars_first(integration))
         db.add = MagicMock(side_effect=added.append)
+
+        from api.v1.routes.integrations.sync import trigger_sync
 
         with patch(
             "workers.tasks.sync_tasks.sync_integration_products.apply_async",
