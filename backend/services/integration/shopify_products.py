@@ -21,9 +21,11 @@ Uses from ShopifyService (via self):
 Place at: backend/services/integration/shopify_products.py
 """
 
+import asyncio
 import logging
 
 import httpx
+from celery.exceptions import SoftTimeLimitExceeded
 
 from .circuit_breaker import CircuitOpenError
 from .http_client import RetryableClient
@@ -34,6 +36,19 @@ from .schemas import (
 )
 
 logger = logging.getLogger(__name__)
+
+# One page is one GraphQL call. Stop rather than follow hasNextPage forever.
+_CURSOR_PAGE_LIMIT = 500
+# GraphQL THROTTLED is an HTTP 200 with an errors payload, so the HTTP client
+# does not retry it. Retry only that case, a small number of times.
+_THROTTLE_ATTEMPTS = 3
+
+
+def _is_throttled(exc: Exception) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        if exc.response.status_code == 429:
+            return True
+    return "throttl" in str(exc).lower()
 
 
 class ShopifyProductsMixin:
@@ -118,6 +133,34 @@ class ShopifyProductsMixin:
         except (httpx.RequestError, ValueError) as e:
             return ProductSyncResult(success=False, error=str(e))
 
+    async def _fetch_cursor_page(self, store_url: str, shop_domain: str, access_token: str, query: str) -> dict:
+        """One cursor-enumeration request. Retry only THROTTLED. Re-raise everything else."""
+        last_error: Exception | None = None
+        for attempt in range(_THROTTLE_ATTEMPTS):
+            try:
+                async with RetryableClient(store_url, "shopify", self.retry_config, 30.0) as rc:
+                    return await self._graphql(rc, shop_domain, access_token, query)
+            except SoftTimeLimitExceeded:
+                raise
+            except (httpx.HTTPStatusError, ValueError) as exc:
+                if not _is_throttled(exc):
+                    logger.error("fetch_product_cursors: %s", exc)
+                    raise
+                last_error = exc
+                if attempt >= _THROTTLE_ATTEMPTS - 1:
+                    logger.error(
+                        "fetch_product_cursors: throttled after %s attempts",
+                        _THROTTLE_ATTEMPTS,
+                    )
+                    raise
+                logger.warning(
+                    "fetch_product_cursors: throttled, retry %s/%s",
+                    attempt + 1,
+                    _THROTTLE_ATTEMPTS,
+                )
+                await asyncio.sleep(min(2**attempt, 8))
+        raise last_error or RuntimeError("fetch_product_cursors: throttle retries exhausted")
+
     async def fetch_product_cursors(
         self,
         store_url: str,
@@ -139,8 +182,15 @@ class ShopifyProductsMixin:
 
         cursors: list[str | None] = [None]  # First chunk always starts at None
         current_cursor: str | None = None
+        pages = 0
 
         while True:
+            pages += 1
+            if pages > _CURSOR_PAGE_LIMIT:
+                raise RuntimeError(
+                    f"Shopify cursor enumeration exceeded {_CURSOR_PAGE_LIMIT} pages"
+                )
+
             after_clause = f', after: "{current_cursor}"' if current_cursor else ""
             query = f"""
                 query {{
@@ -150,16 +200,14 @@ class ShopifyProductsMixin:
                     }}
                 }}
             """
-            try:
-                async with RetryableClient(store_url, "shopify", self.retry_config, 30.0) as rc:
-                    data = await self._graphql(rc, shop_domain, access_token, query)
-            except Exception as exc:
-                logger.warning("fetch_product_cursors: graphql error %s", exc)
-                break
+            data = await self._fetch_cursor_page(store_url, shop_domain, access_token, query)
 
-            products_data = data.get("products", {})
-            edges = products_data.get("edges", [])
-            page_info = products_data.get("pageInfo", {})
+            products_data = data.get("products") if isinstance(data, dict) else None
+            if not isinstance(products_data, dict):
+                raise RuntimeError("Shopify cursor response did not include a products list")
+
+            edges = products_data.get("edges") or []
+            page_info = products_data.get("pageInfo") or {}
 
             if not edges:
                 break

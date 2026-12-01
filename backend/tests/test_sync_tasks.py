@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
+import httpx
 import pytest
 
 from workers.tasks.sync_tasks import (
@@ -134,4 +135,40 @@ class TestChordErrback:
         assert log.completed_at is not None
         assert log.error_details
         assert "Chord error" in log.error_details
+        db.commit.assert_awaited()
+
+
+class TestCursorFailureEndsSync:
+    @pytest.mark.asyncio
+    async def test_cursor_http_503_marks_sync_error_and_closes_log(self):
+        """A cursor error that propagates must end the sync as error (failed)."""
+        integration = _shopify_integration()
+        log = _open_log()
+        maker, db = _session_maker(
+            _scalars_first(integration),
+            _scalars_first(integration),
+            _scalars_first(log),
+        )
+        request = httpx.Request("POST", "https://demo.myshopify.com/admin/api/graphql.json")
+        response = httpx.Response(503, request=request)
+        shopify = MagicMock()
+        shopify.validate_token_or_raise = AsyncMock(return_value=None)
+        shopify.fetch_product_cursors = AsyncMock(
+            side_effect=httpx.HTTPStatusError("HTTP 503", request=request, response=response)
+        )
+
+        with (
+            patch("workers.tasks.sync_tasks.get_task_session_maker", return_value=maker),
+            patch("workers.tasks.sync_tasks.decrypt_token", return_value="token"),
+            patch("services.integration.shopify_service.ShopifyService", return_value=shopify),
+        ):
+            with pytest.raises(httpx.HTTPStatusError):
+                await _orchestrate_sync(MagicMock(), _INTEGRATION_ID, _USER_ID)
+
+        assert integration.sync_status == "error"
+        assert integration.error_message
+        assert "503" in integration.error_message
+        assert log.success is False
+        assert log.completed_at is not None
+        assert log.error_details
         db.commit.assert_awaited()
