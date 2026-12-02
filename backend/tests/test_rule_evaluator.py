@@ -7,8 +7,8 @@ Tests cover:
 - RuleEvaluator initialization
 - _rule_applies_to_product (4 scoping conditions)
 - _eval_sentiment_threshold (above/below directions, missing data)
-- _eval_competitor_relative (UUID match, name-based match, lowest price fallback)
-- _match_competitor_by_name (DB lookup, normalization, not found)
+- _eval_competitor_relative (UUID match only; name fallback refused; lowest price fallback)
+- _match_competitor_by_name (raises — name fallback disabled)
 - _eval_time_based (day of week, time range)
 - _eval_volume_surge (surge ratio, zero baseline)
 - _eval_viral_detection (reach, engagement, sentiment checks)
@@ -39,6 +39,7 @@ import pytest
 
 # Import after isolation
 from services.pricing.rule_evaluator import (
+    CompetitorMatchError,
     MarketSignals,
     RuleEvaluator,
 )
@@ -423,11 +424,14 @@ class TestEvalCompetitorRelative:
         assert result["rule_type"] == "competitor_relative"
 
     @pytest.mark.asyncio
-    async def test_uuid_no_match_tries_name(self):
-        """When UUID doesn't match, falls back to name-based matching."""
+    async def test_uuid_no_match_does_not_silently_name_match(self):
+        """When UUID doesn't match, must NOT silently succeed via name fallback.
+
+        Same-name competitor under a different UUID must not be applied.
+        """
         rule = make_rule(competitor_id=COMP_ID_A)
         signals = make_signals(competitor_prices={COMP_ID_B: Decimal("89.99")})
-        # Mock name-based match to return a result
+        # Even if name matching would have returned COMP_ID_B, eval must refuse.
         self.evaluator._match_competitor_by_name = AsyncMock(
             return_value={
                 "competitor_id": COMP_ID_B,
@@ -436,16 +440,14 @@ class TestEvalCompetitorRelative:
             }
         )
         result = await self.evaluator._eval_competitor_relative(rule, signals)
-        assert result is not None
-        assert result["matched_by"] == "name"
-        assert result["competitor_price"] == 89.99
+        assert result is None
+        self.evaluator._match_competitor_by_name.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_uuid_no_match_name_no_match(self):
-        """When neither UUID nor name matches, returns None."""
+    async def test_uuid_no_match_returns_none(self):
+        """When competitor UUID is absent from signals, rule does not match."""
         rule = make_rule(competitor_id=COMP_ID_A)
         signals = make_signals(competitor_prices={COMP_ID_B: Decimal("89.99")})
-        self.evaluator._match_competitor_by_name = AsyncMock(return_value=None)
         result = await self.evaluator._eval_competitor_relative(rule, signals)
         assert result is None
 
@@ -497,115 +499,28 @@ class TestEvalCompetitorRelative:
 
 
 # ============================================================
-# 6. _match_competitor_by_name
+# 6. _match_competitor_by_name (disabled — must fail loudly)
 # ============================================================
 
 
-class TestMatchCompetitorByName:
+class TestMatchCompetitorByNameDisabled:
     def setup_method(self):
         self.db = make_mock_db()
         self.evaluator = RuleEvaluator(self.db)
 
     @pytest.mark.asyncio
-    async def test_empty_available_prices(self):
-        result = await self.evaluator._match_competitor_by_name(COMP_ID_A, {})
-        assert result is None
+    async def test_name_fallback_raises_even_when_empty(self):
+        with pytest.raises(CompetitorMatchError, match="Name-based competitor matching is disabled"):
+            await self.evaluator._match_competitor_by_name(COMP_ID_A, {})
 
     @pytest.mark.asyncio
-    @patch(f"{SERVICE_PATH}.select")
-    async def test_target_competitor_not_found(self, mock_select):
-        """Rule's competitor_id not in DB → returns None."""
-        mock_chain = MagicMock()
-        mock_chain.where.return_value = mock_chain
-        mock_select.return_value = mock_chain
-
-        # First query: target name → None
-        mock_result = MagicMock()
-        mock_result.scalar.return_value = None
-        self.db.execute.return_value = mock_result
-
-        result = await self.evaluator._match_competitor_by_name(COMP_ID_A, {COMP_ID_B: Decimal("99.99")})
-        assert result is None
-
-    @pytest.mark.asyncio
-    @patch(f"{SERVICE_PATH}.select")
-    async def test_name_match_found(self, mock_select):
-        """Finds matching competitor by name."""
-        mock_chain = MagicMock()
-        mock_chain.where.return_value = mock_chain
-        mock_select.return_value = mock_chain
-
-        # First query: target name
-        mock_result_1 = MagicMock()
-        mock_result_1.scalar.return_value = "Amazon"
-
-        # Second query: available competitors
-        mock_result_2 = MagicMock()
-        mock_result_2.all.return_value = [(COMP_ID_B, "Amazon")]
-
-        self.db.execute.side_effect = [mock_result_1, mock_result_2]
-
-        result = await self.evaluator._match_competitor_by_name(COMP_ID_A, {COMP_ID_B: Decimal("99.99")})
-        assert result is not None
-        assert result["competitor_id"] == COMP_ID_B
-        assert result["price"] == Decimal("99.99")
-        assert result["name"] == "Amazon"
-
-    @pytest.mark.asyncio
-    @patch(f"{SERVICE_PATH}.select")
-    async def test_name_match_case_insensitive(self, mock_select):
-        """Name matching is case-insensitive."""
-        mock_chain = MagicMock()
-        mock_chain.where.return_value = mock_chain
-        mock_select.return_value = mock_chain
-
-        mock_result_1 = MagicMock()
-        mock_result_1.scalar.return_value = "AMAZON"
-
-        mock_result_2 = MagicMock()
-        mock_result_2.all.return_value = [(COMP_ID_B, "amazon")]
-
-        self.db.execute.side_effect = [mock_result_1, mock_result_2]
-
-        result = await self.evaluator._match_competitor_by_name(COMP_ID_A, {COMP_ID_B: Decimal("99.99")})
-        assert result is not None
-
-    @pytest.mark.asyncio
-    @patch(f"{SERVICE_PATH}.select")
-    async def test_name_match_strips_whitespace(self, mock_select):
-        mock_chain = MagicMock()
-        mock_chain.where.return_value = mock_chain
-        mock_select.return_value = mock_chain
-
-        mock_result_1 = MagicMock()
-        mock_result_1.scalar.return_value = "  Amazon  "
-
-        mock_result_2 = MagicMock()
-        mock_result_2.all.return_value = [(COMP_ID_B, "Amazon")]
-
-        self.db.execute.side_effect = [mock_result_1, mock_result_2]
-
-        result = await self.evaluator._match_competitor_by_name(COMP_ID_A, {COMP_ID_B: Decimal("99.99")})
-        assert result is not None
-
-    @pytest.mark.asyncio
-    @patch(f"{SERVICE_PATH}.select")
-    async def test_no_name_match(self, mock_select):
-        """No competitor with matching name → returns None."""
-        mock_chain = MagicMock()
-        mock_chain.where.return_value = mock_chain
-        mock_select.return_value = mock_chain
-
-        mock_result_1 = MagicMock()
-        mock_result_1.scalar.return_value = "Amazon"
-
-        mock_result_2 = MagicMock()
-        mock_result_2.all.return_value = [(COMP_ID_B, "Walmart")]
-
-        self.db.execute.side_effect = [mock_result_1, mock_result_2]
-
-        result = await self.evaluator._match_competitor_by_name(COMP_ID_A, {COMP_ID_B: Decimal("99.99")})
-        assert result is None
+    async def test_name_fallback_raises_instead_of_silent_success(self):
+        """Calling name match must raise — never return a same-name UUID remap."""
+        with pytest.raises(CompetitorMatchError, match="UUID/id only"):
+            await self.evaluator._match_competitor_by_name(
+                COMP_ID_A, {COMP_ID_B: Decimal("99.99")}
+            )
+        self.db.execute.assert_not_awaited()
 
 
 # ============================================================

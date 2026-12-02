@@ -246,6 +246,11 @@ class ProductSyncHandler:
         Returns:
             Tuple of (created, updated) counts
         """
+        if not external_product.id:
+            raise SyncError(
+                "Cannot sync product without an external product ID (Shopify GID)"
+            )
+
         created, updated = 0, 0
 
         variants = external_product.variants or []

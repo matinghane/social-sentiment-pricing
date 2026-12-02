@@ -8,9 +8,9 @@ Updated to support rule scoping:
 - applies_to_categories: Rule applies to products in specific categories
 - product_id: Legacy single-product targeting (still supported)
 
-PATCHED 2026-01-07: Fixed duplicate competitor UUID issue
-- Added name-based competitor matching when UUID doesn't match directly
-- Handles cases where multiple competitor entries exist with same name (e.g., "Amazon")
+PATCHED: Competitor matching is UUID/id only.
+Name-based fallback is disabled — it can silently attach the wrong competitor
+when duplicate names exist. Unmatched competitor_id fails loudly (no silent match).
 """
 
 import logging
@@ -22,11 +22,14 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from models.competitor import Competitor
 from models.pricing_rule import PricingRule, RuleType
 from models.product import Product
 
 logger = logging.getLogger(__name__)
+
+
+class CompetitorMatchError(ValueError):
+    """Raised when name-based competitor matching is attempted or required."""
 
 
 @dataclass
@@ -138,7 +141,6 @@ class RuleEvaluator:
                 if datetime.now(UTC) < cooldown_until:
                     continue
 
-            # PATCHED: Now async to support name-based competitor matching
             match_details = await self._evaluate_rule(rule, product, signals)
             if match_details:
                 # Check cross-platform price consistency
@@ -231,13 +233,13 @@ class RuleEvaluator:
         """
         Evaluate competitor-relative pricing rule.
 
-        PATCHED: Now matches by competitor NAME when UUID doesn't match directly.
-        This handles cases where duplicate competitor entries exist (e.g., multiple "Amazon" UUIDs).
+        Match by competitor UUID/id only. Name-based fallback is disabled —
+        same display names must not silently resolve to a different UUID.
         """
 
         # If a specific competitor is set on the rule
         if rule.competitor_id:
-            # First try direct UUID match (fast path)
+            # Direct UUID match only
             if rule.competitor_id in signals.competitor_prices:
                 competitor_price = signals.competitor_prices[rule.competitor_id]
                 logger.debug(f"Competitor rule matched by UUID: {rule.competitor_id}")
@@ -249,27 +251,14 @@ class RuleEvaluator:
                     "price_position": rule.price_position,
                 }
 
-            # UUID didn't match - try matching by competitor NAME
-            # This handles duplicate competitor entries (e.g., multiple "Amazon" UUIDs)
-            logger.debug(
-                f"Competitor UUID {rule.competitor_id} not in signals, "
-                f"attempting name-based match. Available: {list(signals.competitor_prices.keys())}"
+            # UUID not in signals — refuse name fallback; fail loudly (no silent wrong match)
+            logger.error(
+                "Competitor rule unmatched: competitor_id=%s not in signals. "
+                "Name-based matching is disabled. Available ids: %s",
+                rule.competitor_id,
+                list(signals.competitor_prices.keys()),
             )
-            matched = await self._match_competitor_by_name(rule.competitor_id, signals.competitor_prices)
-            if matched:
-                logger.info(
-                    f"Competitor rule matched by NAME: rule uses {rule.competitor_id}, "
-                    f"matched to {matched['competitor_id']} ({matched['name']})"
-                )
-                return {
-                    "rule_type": "competitor_relative",
-                    "competitor_id": str(matched["competitor_id"]),
-                    "competitor_price": float(matched["price"]),
-                    "margin_percent": float(rule.competitor_margin_percent or 0),
-                    "price_position": rule.price_position,
-                    "matched_by": "name",  # Flag for debugging
-                    "original_competitor_id": str(rule.competitor_id),  # For audit trail
-                }
+            return None
 
         # If no specific competitor, check if ANY competitor price is available
         if not rule.competitor_id and signals.competitor_prices:
@@ -293,51 +282,17 @@ class RuleEvaluator:
     async def _match_competitor_by_name(
         self, rule_competitor_id: UUID, available_competitor_prices: dict[UUID, Decimal]
     ) -> dict | None:
+        """Name-based competitor matching is disabled.
+
+        Historically this remapped rule competitor UUIDs to differently-id'd
+        rows that shared a display name, which could silently apply the wrong
+        competitor price. Callers must match by UUID/id only.
         """
-        Find a matching competitor by name when UUIDs don't match directly.
-
-        This handles the case where:
-        - Rule targets competitor_id A (name="Amazon")
-        - Product's competitor data uses competitor_id B (name="Amazon")
-        - UUIDs differ but they're the same logical competitor
-
-        Returns:
-            {"competitor_id": UUID, "price": Decimal, "name": str} or None
-        """
-        if not available_competitor_prices:
-            return None
-
-        # Get the name of the rule's target competitor
-        stmt = select(Competitor.name).where(Competitor.id == rule_competitor_id)
-        result = await self.db.execute(stmt)
-        target_name = result.scalar()
-
-        if not target_name:
-            logger.warning(f"Competitor {rule_competitor_id} not found in database")
-            return None
-
-        # Normalize for comparison (lowercase, strip whitespace)
-        target_name_normalized = target_name.lower().strip()
-        logger.debug(f"Looking for competitor name match: '{target_name}'")
-
-        # Get names for all available competitor prices
-        available_ids = list(available_competitor_prices.keys())
-        stmt = select(Competitor.id, Competitor.name).where(Competitor.id.in_(available_ids))
-        result = await self.db.execute(stmt)
-        available_competitors = result.all()
-
-        # Find matching competitor by name
-        for comp_id, comp_name in available_competitors:
-            if comp_name and comp_name.lower().strip() == target_name_normalized:
-                logger.debug(f"Found name match: {comp_id} ('{comp_name}')")
-                return {
-                    "competitor_id": comp_id,
-                    "price": available_competitor_prices[comp_id],
-                    "name": comp_name,
-                }
-
-        logger.debug(f"No name match found for '{target_name}' among {[c[1] for c in available_competitors]}")
-        return None
+        raise CompetitorMatchError(
+            f"Name-based competitor matching is disabled; match by competitor "
+            f"UUID/id only (refused name fallback for {rule_competitor_id}). "
+            f"Available ids: {list(available_competitor_prices.keys())}"
+        )
 
     def _eval_time_based(self, rule: PricingRule) -> dict | None:
         """Evaluate time-based rule."""
