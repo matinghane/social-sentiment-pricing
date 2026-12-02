@@ -87,7 +87,7 @@ jobs:
       - name: Run type check with mypy
         run: |
           pip install mypy
-          mypy . --ignore-missing-imports --no-error-summary || true
+          mypy . --ignore-missing-imports --no-error-summary
 
       - name: Run linter
         run: |
