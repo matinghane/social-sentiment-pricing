@@ -48,6 +48,12 @@ export type RecommendationStatus =
  * A pricing rule response from GET endpoints
  * Matches: components["schemas"]["PricingRuleResponse"]
  */
+/** Product linked on GET /pricing/rules/{id} */
+export interface RuleLinkedProduct {
+  id: string;
+  name: string;
+}
+
 export interface PricingRule {
   id: string;
   user_id: string;
@@ -90,6 +96,10 @@ export interface PricingRule {
 
   created_at: string;
   updated_at: string;
+
+  // Enriched on GET /rules/{id}
+  competitor_name?: string | null;
+  products?: RuleLinkedProduct[];
 }
 
 /**

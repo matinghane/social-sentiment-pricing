@@ -31,6 +31,7 @@ from schemas.pricing import (
     PricingRuleResponse,
     PricingRuleUpdate,
 )
+from services.pricing.rule_detail import enrich_rule_response
 
 router = APIRouter()
 
@@ -163,11 +164,12 @@ async def get_rule(
     Get a specific pricing rule by ID.
 
     - Returns 404 if rule doesn't exist or doesn't belong to user
+    - Includes competitor_name and linked products (id + name) when present
     """
     rule = await db.get(PricingRule, rule_id)
     if not rule or rule.user_id != current_user.id:
         raise HTTPException(status_code=404, detail="Rule not found")
-    return rule
+    return await enrich_rule_response(rule, db, current_user.id)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

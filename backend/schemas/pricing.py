@@ -97,6 +97,13 @@ class PricingRuleUpdate(BaseModel):
     cooldown_hours: int | None = None
 
 
+class RuleLinkedProduct(BaseModel):
+    """Product linked to a pricing rule (id + display name)."""
+
+    id: UUID
+    name: str
+
+
 class PricingRuleResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID
@@ -143,6 +150,10 @@ class PricingRuleResponse(BaseModel):
 
     created_at: datetime
     updated_at: datetime | None
+
+    # Enriched on GET /rules/{id} (optional elsewhere)
+    competitor_name: str | None = None
+    products: list[RuleLinkedProduct] = Field(default_factory=list)
 
 
 # ═══════════════════════════════════════════════════════════════

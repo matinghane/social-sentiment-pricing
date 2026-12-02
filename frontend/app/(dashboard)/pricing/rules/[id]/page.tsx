@@ -95,6 +95,9 @@ export default function EditPricingRulePage() {
     );
   }
 
+  const linkedProducts = rule.products ?? [];
+  const showDetailSummary = Boolean(rule.competitor_name) || linkedProducts.length > 0;
+
   return (
     <div className="p-6 max-w-3xl mx-auto">
       {/* Header */}
@@ -114,6 +117,24 @@ export default function EditPricingRulePage() {
           Modify the conditions and actions for {rule.name}
         </p>
       </div>
+
+      {showDetailSummary && (
+        <Card padding="md" className="mb-6">
+          <h2 className="text-sm font-semibold text-gray-900 mb-3">Rule details</h2>
+          {rule.competitor_name && (
+            <p className="text-sm text-gray-700 mb-2">
+              <span className="font-medium text-gray-900">Competitor:</span>{' '}
+              {rule.competitor_name}
+            </p>
+          )}
+          {linkedProducts.length > 0 && (
+            <div className="text-sm text-gray-700">
+              <span className="font-medium text-gray-900">Products:</span>{' '}
+              {linkedProducts.map((p) => p.name).join(', ')}
+            </div>
+          )}
+        </Card>
+      )}
 
       {/* Form */}
       <RuleForm
