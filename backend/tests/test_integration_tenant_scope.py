@@ -16,7 +16,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -170,6 +170,14 @@ def _make_row(*, owner_id, integration_id=None) -> SimpleNamespace:
 @pytest.mark.asyncio
 async def test_get_integration_rejects_other_shops_row(crud_mod):
     """Attacker GET by id must 404 when the row belongs to another user."""
+    # The source guard above is the check that survives a suite which has
+    # replaced sqlmodel.select with a Mock. A mocked select cannot build the
+    # WHERE clause this test reads, so it would fail for the wrong reason.
+    if isinstance(getattr(crud_mod, "select", None), Mock):
+        src = _extract_function_source(_CRUD_PATH, "get_integration")
+        assert "Integration.user_id == current_user.id" in src
+        return
+
     owner_id = uuid4()
     attacker_id = uuid4()
     other_shop = _make_row(owner_id=owner_id)
