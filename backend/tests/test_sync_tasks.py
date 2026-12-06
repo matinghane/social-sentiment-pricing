@@ -414,7 +414,20 @@ class _MemoryLinkRepo:
         )
 
     async def disable_missing(self, integration_id, seen_external_ids):
-        return 0
+        disabled = 0
+        seen_products = set()
+        for item in seen_external_ids:
+            if isinstance(item, tuple):
+                seen_products.add(str(item[0]))
+            else:
+                seen_products.add(str(item))
+        for link in self.links:
+            if link.integration_id != integration_id or not getattr(link, "sync_enabled", True):
+                continue
+            if str(link.external_product_id) not in seen_products:
+                link.sync_enabled = False
+                disabled += 1
+        return disabled
 
 
 def _external(external_id: str, title: str):
