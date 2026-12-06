@@ -23,12 +23,16 @@ from fastapi import HTTPException
 _BACKEND = Path(__file__).resolve().parents[1]
 _TASKS_PATH = _BACKEND / "api" / "v1" / "routes" / "sentiment" / "tasks.py"
 
-# celery.result can hang on import in some envs
-_mock_celery_result = types.ModuleType("celery.result")
-_mock_celery_result.AsyncResult = MagicMock()
-sys.modules["celery.result"] = _mock_celery_result
-if "celery" not in sys.modules:
-    sys.modules["celery"] = types.ModuleType("celery")
+_TOUCHED_MODULES = (
+    "celery.result",
+    "celery",
+    "db.session",
+    "core.deps",
+    "core.rate_limit",
+    "workers",
+    "workers.tasks",
+    "workers.tasks.ingestion_tasks",
+)
 
 
 async def _stub_get_session():
@@ -49,35 +53,52 @@ class _PassthroughLimiter:
 
 
 def _load_tasks():
-    sys.modules["db.session"] = types.SimpleNamespace(get_session=_stub_get_session)
-    sys.modules["core.deps"] = types.SimpleNamespace(get_current_user=_stub_get_current_user)
-    sys.modules["core.rate_limit"] = types.SimpleNamespace(
-        limiter=_PassthroughLimiter(),
-        BULK_RATE_LIMIT="10/minute",
-    )
-    for pkg, rel in (("workers", "workers"), ("workers.tasks", "workers/tasks")):
-        if pkg not in sys.modules or not hasattr(sys.modules[pkg], "__path__"):
-            mod = types.ModuleType(pkg)
-            mod.__path__ = [str(_BACKEND / rel)]
-            sys.modules[pkg] = mod
-    ingestion = types.ModuleType("workers.tasks.ingestion_tasks")
-    ingestion.fetch_for_product = MagicMock()
-    ingestion.process_pending_mentions = MagicMock()
-    sys.modules["workers.tasks.ingestion_tasks"] = ingestion
+    saved = {name: sys.modules.get(name) for name in _TOUCHED_MODULES}
+    removed_models = {}
+    try:
+        # celery.result can hang on import in some envs
+        celery_result = types.ModuleType("celery.result")
+        celery_result.AsyncResult = MagicMock()
+        sys.modules["celery.result"] = celery_result
+        if "celery" not in sys.modules:
+            sys.modules["celery"] = types.ModuleType("celery")
 
-    # Drop a polluted MagicMock models stub if a prior test left one.
-    for key in list(sys.modules):
-        if key == "models" or key.startswith("models."):
-            obj = sys.modules[key]
-            if isinstance(obj, MagicMock):
-                del sys.modules[key]
+        sys.modules["db.session"] = types.SimpleNamespace(get_session=_stub_get_session)
+        sys.modules["core.deps"] = types.SimpleNamespace(get_current_user=_stub_get_current_user)
+        sys.modules["core.rate_limit"] = types.SimpleNamespace(
+            limiter=_PassthroughLimiter(),
+            BULK_RATE_LIMIT="10/minute",
+        )
+        for pkg, rel in (("workers", "workers"), ("workers.tasks", "workers/tasks")):
+            if pkg not in sys.modules or not hasattr(sys.modules[pkg], "__path__"):
+                mod = types.ModuleType(pkg)
+                mod.__path__ = [str(_BACKEND / rel)]
+                sys.modules[pkg] = mod
+        ingestion = types.ModuleType("workers.tasks.ingestion_tasks")
+        ingestion.fetch_for_product = MagicMock()
+        ingestion.process_pending_mentions = MagicMock()
+        sys.modules["workers.tasks.ingestion_tasks"] = ingestion
 
-    spec = importlib.util.spec_from_file_location("sentiment_tasks_bug078", _TASKS_PATH)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module, ingestion
+        # Drop a polluted MagicMock models stub if a prior test left one.
+        for key in list(sys.modules):
+            if key == "models" or key.startswith("models."):
+                obj = sys.modules[key]
+                if isinstance(obj, MagicMock):
+                    removed_models[key] = sys.modules.pop(key)
+
+        spec = importlib.util.spec_from_file_location("sentiment_tasks_bug078", _TASKS_PATH)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module, ingestion
+    finally:
+        for name, previous in saved.items():
+            if previous is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
+        sys.modules.update(removed_models)
 
 
 _mod, _ingestion = _load_tasks()
