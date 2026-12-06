@@ -14,6 +14,7 @@ from uuid import UUID
 
 import httpx
 import pytest
+from celery.exceptions import SoftTimeLimitExceeded
 
 from workers.tasks.sync_tasks import (
     _handle_sync_error,
@@ -346,3 +347,175 @@ class TestChunkUpsertCommitsLinks:
         assert order[0][1]["integration_id"] == integration.id
         assert order[1] == "commit"
         db.commit.assert_awaited()
+
+
+class _MemoryProductRepo:
+    def __init__(self):
+        self.products = {}
+        self.by_sku = {}
+
+    async def find_by_sku(self, user_id, sku):
+        return self.by_sku.get((user_id, sku))
+
+    async def find_by_id(self, product_id):
+        return self.products.get(product_id)
+
+    async def create(self, **kwargs):
+        product_id = UUID(int=len(self.products) + 1)
+        product = SimpleNamespace(id=product_id, **kwargs)
+        self.products[product_id] = product
+        self.by_sku[(kwargs["user_id"], kwargs["sku"])] = product
+        return product
+
+    async def update(self, product, **kwargs):
+        for key, value in kwargs.items():
+            if value is not None:
+                setattr(product, key, value)
+        return product
+
+
+class _MemoryLinkRepo:
+    def __init__(self):
+        self.links = []
+
+    async def find_by_external_id(self, integration_id, external_product_id, **_kwargs):
+        for link in self.links:
+            if (
+                link.integration_id == integration_id
+                and link.external_product_id == external_product_id
+                and link.sync_enabled
+            ):
+                return link
+        return None
+
+    async def create(self, **kwargs):
+        link = SimpleNamespace(**kwargs)
+        self.links.append(link)
+        return link
+
+    async def update_prices(self, link, **kwargs):
+        for key, value in kwargs.items():
+            setattr(link, key, value)
+        return link
+
+    async def count_active(self, integration_id):
+        return sum(
+            1
+            for link in self.links
+            if link.integration_id == integration_id and link.sync_enabled
+        )
+
+    async def disable_missing(self, integration_id, seen_external_ids):
+        return 0
+
+
+def _external(external_id: str, title: str):
+    from services.integration.schemas import ExternalProduct
+
+    return ExternalProduct(id=external_id, title=title, sku=f"SKU-{external_id}", price=10.0)
+
+
+class TestNamedSyncOutcomes:
+    """Names match the trial checklist. Stored success is idle. Stored failure is error."""
+
+    @pytest.mark.asyncio
+    async def test_successful_sync_ends_in_final_success_state(self):
+        """successful sync ends in final success state"""
+        integration = _shopify_integration()
+        log = _open_log()
+        maker, db = _session_maker(
+            _scalars_first(integration),
+            _scalars_first(integration),
+            _scalars_first(log),
+        )
+        shopify = MagicMock()
+        shopify.validate_token_or_raise = AsyncMock(return_value=None)
+        shopify.fetch_product_cursors = AsyncMock(return_value=[None])
+        handler = MagicMock()
+        handler.sync_all_products = AsyncMock(return_value=(2, 0, 0))
+
+        with (
+            patch("workers.tasks.sync_tasks.get_task_session_maker", return_value=maker),
+            patch("workers.tasks.sync_tasks.decrypt_token", return_value="token"),
+            patch("services.integration.shopify_service.ShopifyService", return_value=shopify),
+            patch(
+                "services.integration.handlers.product_sync_handler.ProductSyncHandler",
+                return_value=handler,
+            ),
+        ):
+            result = await _orchestrate_sync(MagicMock(), _INTEGRATION_ID, _USER_ID)
+
+        assert result["success"] is True
+        assert result["mode"] == "single_pass"
+        assert integration.sync_status == "idle"
+        assert integration.error_message is None
+        assert log.success is True
+        assert log.completed_at is not None
+        assert log.error_details is None
+        db.commit.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_orchestrator_timeout_ends_in_failed_state_and_closes_the_log(self):
+        """orchestrator timeout ends in failed state and closes the log"""
+        integration = _shopify_integration()
+        log = _open_log()
+        maker, db = _session_maker(
+            _scalars_first(integration),
+            _scalars_first(integration),
+            _scalars_first(log),
+        )
+        shopify = MagicMock()
+        shopify.validate_token_or_raise = AsyncMock(return_value=None)
+        shopify.fetch_product_cursors = AsyncMock(side_effect=SoftTimeLimitExceeded())
+
+        with (
+            patch("workers.tasks.sync_tasks.get_task_session_maker", return_value=maker),
+            patch("workers.tasks.sync_tasks.decrypt_token", return_value="token"),
+            patch("services.integration.shopify_service.ShopifyService", return_value=shopify),
+        ):
+            with pytest.raises(SoftTimeLimitExceeded):
+                await _orchestrate_sync(MagicMock(), _INTEGRATION_ID, _USER_ID)
+
+        assert integration.sync_status == "error"
+        assert integration.error_message
+        assert "timed out" in integration.error_message.lower()
+        assert log.success is False
+        assert log.completed_at is not None
+        assert log.error_details
+        assert "timed out" in log.error_details.lower()
+        db.commit.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_every_fetched_product_stays_linked_after_sync(self):
+        """every fetched product stays linked after sync"""
+        integration = _shopify_integration()
+        maker, _db = _session_maker(_scalars_first(integration))
+        fetched = [_external("101", "Hat"), _external("102", "Coat"), _external("103", "Scarf")]
+        fetch = SimpleNamespace(success=True, products=fetched, error=None)
+        shopify = MagicMock()
+        shopify.fetch_products = AsyncMock(return_value=fetch)
+        products = _MemoryProductRepo()
+        links = _MemoryLinkRepo()
+
+        with (
+            patch("workers.tasks.sync_tasks.get_task_session_maker", return_value=maker),
+            patch("workers.tasks.sync_tasks.decrypt_token", return_value="token"),
+            patch("services.integration.shopify_service.ShopifyService", return_value=shopify),
+            patch(
+                "services.integration.repositories.product_repo.ProductRepository",
+                return_value=products,
+            ),
+            patch(
+                "services.integration.repositories.link_repo.LinkRepository",
+                return_value=links,
+            ),
+        ):
+            result = await _sync_chunk(MagicMock(), _INTEGRATION_ID, _USER_ID, None, 100)
+
+        assert result["success"] is True
+        assert result["created"] == 3
+        linked_ids = {link.external_product_id for link in links.links if link.sync_enabled}
+        assert linked_ids == {"101", "102", "103"}
+        assert len(links.links) == 3
+        assert all(link.integration_id == integration.id for link in links.links)
+        assert len(products.products) == 3

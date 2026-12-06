@@ -201,3 +201,44 @@ class TestTriggerSyncDispatchFailure:
         assert log.success is False
         assert log.error_details
         assert db.commit.await_count >= 2
+
+
+class TestSecondSyncWhileOneIsRunning:
+    @pytest.mark.asyncio
+    async def test_second_sync_while_one_is_running_does_not_duplicate_products(self):
+        """second sync while one is running does not duplicate products"""
+        integration_id = uuid4()
+        user_id = uuid4()
+        integration = SimpleNamespace(
+            id=integration_id,
+            user_id=user_id,
+            status=IntegrationStatus.ACTIVE,
+            sync_status="syncing",
+            last_sync_at=None,
+            products_synced=2,
+            store_url="demo.myshopify.com",
+            error_message=None,
+        )
+        db = AsyncMock()
+        db.execute = AsyncMock(return_value=_scalars_first(integration))
+        db.add = MagicMock()
+
+        with patch(
+            "workers.tasks.sync_tasks.sync_integration_products.apply_async",
+        ) as apply_async:
+            with pytest.raises(HTTPException) as exc_info:
+                await trigger_sync(
+                    _request(),
+                    integration_id,
+                    SyncTriggerRequest(sync_type="full"),
+                    db,
+                    SimpleNamespace(id=user_id),
+                )
+
+        assert exc_info.value.status_code == 400
+        assert "already in progress" in str(exc_info.value.detail).lower()
+        apply_async.assert_not_called()
+        db.add.assert_not_called()
+        db.commit.assert_not_awaited()
+        assert integration.sync_status == "syncing"
+        assert integration.products_synced == 2
