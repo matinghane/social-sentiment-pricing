@@ -260,6 +260,15 @@ async def _self_check() -> int:
         def __init__(self):
             self.links = []
 
+        async def find_any_by_external_product(self, integration_id, external_product_id):
+            for link in self.links:
+                if (
+                    link.integration_id == integration_id
+                    and link.external_product_id == external_product_id
+                ):
+                    return link
+            return None
+
         async def find_by_external_id(self, integration_id, external_product_id, **_kwargs):
             for link in self.links:
                 if (
@@ -271,6 +280,7 @@ async def _self_check() -> int:
             return None
 
         async def create(self, **kwargs):
+            kwargs.setdefault("sync_enabled", True)
             link = SimpleNamespace(**kwargs)
             self.links.append(link)
             return link
