@@ -149,7 +149,7 @@ async def test_reapply_same_recommendation_does_not_push():
     shared = _shared(rec)
     service = ApprovalService(_Session(shared, product))
 
-    async def once(_self, product):
+    async def once(_self, product, write_key=None):
         shared.pushes += 1
         return {"success": True, "platform": "shopify"}
 
@@ -176,7 +176,7 @@ async def test_push_verification_failure_does_not_mark_applied():
     product = _product(product_id)
     service = ApprovalService(_Session(_shared(rec), product))
 
-    async def failed_push(_self, product):
+    async def failed_push(_self, product, write_key=None):
         return {
             "success": False,
             "error": "Price verification failed: Expected $59.99, but Shopify shows $49.99",
@@ -204,7 +204,7 @@ async def test_concurrent_pending_applies_result_in_one_push():
     first = ApprovalService(_Session(shared, product))
     second = ApprovalService(_Session(shared, product))
 
-    async def push(self, product):
+    async def push(self, product, write_key=None):
         return await _push(shared, self, product)
 
     with (
