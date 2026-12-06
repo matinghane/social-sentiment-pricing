@@ -85,10 +85,18 @@ class SyncService:
 
     _services: dict[EcommercePlatform, EcommerceService] = {}
     SYNC_TIMEOUT_SECONDS = 300
-    STUCK_SYNC_TIMEOUT_MINUTES = 15  # If syncing for longer than this, it's stuck
-    # Manual recover (POST /sync/recover). Above the 300s Celery hard limit so a
-    # task that is still running is not marked failed. Judged on the open sync
-    # log's started_at, not integration.updated_at.
+    # Three clocks, on purpose. They are not the same number.
+    #
+    # 1. Celery hard limit is SYNC_TIMEOUT_SECONDS (300). A task still inside
+    #    that limit must not be marked failed.
+    # 2. Manual recover (POST /sync/recover) uses MANUAL_RECOVER_AFTER_MINUTES
+    #    on the open sync log's started_at, not integration.updated_at. Six
+    #    minutes is just past the hard limit. The UI polls for 7 minutes and
+    #    only then calls recover, so the log is already old enough.
+    # 3. The beat watchdog uses STUCK_SYNC_TIMEOUT_MINUTES (15) and runs every
+    #    5 minutes. That path is for a dead worker when nobody has the page
+    #    open. It stays longer so it does not race a sync the UI is still polling.
+    STUCK_SYNC_TIMEOUT_MINUTES = 15
     MANUAL_RECOVER_AFTER_MINUTES = 6
 
     def __init__(self, db: AsyncSession):
@@ -203,16 +211,16 @@ class SyncService:
 
     async def get_stuck_syncs(self, user_id: UUID | None = None) -> list[dict]:
         """
-        Get list of integrations currently stuck in 'syncing' status.
+        Integrations the beat watchdog would treat as stuck.
 
-        Useful for diagnostics and admin dashboards.
+        Uses the open sync log's started_at and STUCK_SYNC_TIMEOUT_MINUTES
+        (15). That is the unattended clock. POST /sync/recover uses
+        MANUAL_RECOVER_AFTER_MINUTES (6) instead. updated_at is ignored:
+        page commits refresh it while the sync is still open.
         """
         cutoff = utc_now() - timedelta(minutes=self.STUCK_SYNC_TIMEOUT_MINUTES)
 
-        stmt = select(Integration).where(
-            Integration.sync_status == "syncing",
-            Integration.updated_at < cutoff,
-        )
+        stmt = select(Integration).where(Integration.sync_status == "syncing")
         if user_id:
             stmt = stmt.where(Integration.user_id == user_id)
 

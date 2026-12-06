@@ -438,8 +438,21 @@ async def recover_stuck_sync(
     """
     Recover an integration stuck in 'syncing' status.
 
-    Called by the frontend when sync polling times out after 5 minutes.
-    Resets the integration sync_status to 'error' so the user can retry.
+    Three clocks, and they are different on purpose:
+
+    - The Celery hard limit is 300 seconds. A task still inside that limit
+      is not marked failed.
+    - This route uses the open sync log's started_at and a 6 minute cutoff
+      (SyncService.MANUAL_RECOVER_AFTER_MINUTES), not integration.updated_at.
+    - The UI polls for 7 minutes, then calls this route, so the log is
+      already past 6 minutes. A 5 minute call was always too early and did
+      nothing.
+    - The beat watchdog stays at 15 minutes and runs every 5 minutes. It
+      ends a sync when nobody has the page open. It is longer so it does
+      not race a sync the UI is still polling.
+
+    A recovered sync is stored as sync_status "error" (the failed end
+    state). The response returns that status.
     """
     stmt = select(Integration).where(
         Integration.id == integration_id,

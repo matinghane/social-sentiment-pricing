@@ -32,9 +32,13 @@ export { integrationKeys };
 /**
  * Maximum time to poll for sync status before giving up (7 minutes).
  *
- * Manual recover judges the open sync log's started_at against 6 minutes,
- * which is above the 300s Celery hard limit. Calling recover at 5 minutes
- * was always too early, so the request did nothing and polling stopped.
+ * Three clocks, on purpose:
+ * - Celery hard limit is 300 seconds. A live task is not marked failed before that.
+ * - Manual recover (POST /sync/recover) uses the open log's started_at and 6 minutes.
+ * - This poll waits 7 minutes, then calls recover, so the 6 minute window has passed.
+ *   Calling recover at 5 minutes was always too early and the request did nothing.
+ * - The beat watchdog stays at 15 minutes. It covers a dead worker when this page
+ *   is not open, and it does not race a sync we are still polling.
  */
 const SYNC_POLLING_TIMEOUT_MS = 7 * 60 * 1000; // 7 minutes
 

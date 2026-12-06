@@ -5,6 +5,9 @@ FULL REPLACE
 Patch history:
   2026-03-28: Cursor-based pagination — fetch_product_cursors() + parallel chord.
               sync_status set to "idle"/"error" (not "completed"/"failed").
+              idle is the successful end state. error is the failed end state.
+              A partial chunk failure is also "error". There is no separate
+              stored value for "completed with errors".
   2026-03-29: [NEW] SyncBaseTask base class with on_failure + after_return hooks.
               Guarantees sync_status always reaches a terminal state even if an
               unhandled exception escapes all inner try/except blocks, or if the
@@ -250,11 +253,15 @@ async def _orchestrate_sync(task_self, integration_id: str, user_id: str) -> dic
                 result = await db.execute(stmt)
                 integration = result.scalars().first()
                 if integration and integration.sync_status == "syncing":
+                    if isinstance(exc, SoftTimeLimitExceeded):
+                        message = "Sync timed out before it finished. Please try again."
+                    else:
+                        message = str(exc).strip() or type(exc).__name__
                     integration.sync_status = "error"
-                    integration.error_message = str(exc)[:500]
+                    integration.error_message = message[:500]
                     await _close_open_sync_log(
                         db, integration_id, success=False,
-                        error_details=f"Orchestrator error: {exc}",
+                        error_details=f"Orchestrator error: {message}",
                     )
                     await db.commit()
         except Exception:

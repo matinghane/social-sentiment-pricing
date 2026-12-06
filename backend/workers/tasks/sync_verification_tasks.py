@@ -64,7 +64,12 @@ MAX_PRODUCTS_PER_RUN: int | None = None
 # How old a sync can be before we force a re-check (hours)
 STALE_SYNC_HOURS = 24
 
-# Stuck sync recovery config (Bug #6)
+# Unattended stuck-sync cutoff (beat task, every 5 minutes).
+# Manual recover is 6 minutes and the UI polls for 7. See
+# SyncService.MANUAL_RECOVER_AFTER_MINUTES. This stays at 15 so a dead
+# worker is closed when nobody is watching, without racing a sync the
+# UI is still polling, and without marking a task failed inside the
+# 300s Celery hard limit.
 STUCK_SYNC_TIMEOUT_MINUTES = 15
 
 # Grace period after a fresh OAuth before the health check is allowed to run.
@@ -464,10 +469,11 @@ async def _get_sync_status_report() -> dict:
 
 async def _recover_stuck_syncs() -> dict:
     """
-    Recover integrations stuck in 'syncing' status.
+    Recover integrations stuck in 'syncing' when nobody calls /sync/recover.
 
-    Note (2026-01-28): Added to fix Bug #6 where syncs would get stuck
-    in 'syncing' status forever if the worker crashed.
+    The cutoff is STUCK_SYNC_TIMEOUT_MINUTES (15), on the open log's
+    started_at. Manual recover is 6 minutes and the UI polls for 7. This
+    beat path is the longer, unattended clock. It runs every 5 minutes.
     """
     session_maker = get_task_session_maker()
 

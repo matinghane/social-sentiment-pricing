@@ -314,6 +314,32 @@ class TestInit:
     def test_stuck_sync_timeout(self):
         assert SyncService.STUCK_SYNC_TIMEOUT_MINUTES == 15
 
+    def test_recover_clocks_stay_ordered_and_the_route_does_not_say_five_minutes(self):
+        """Manual recover, the UI poll, and the beat watchdog are different on purpose."""
+        from pathlib import Path
+
+        assert SyncService.MANUAL_RECOVER_AFTER_MINUTES == 6
+        assert SyncService.MANUAL_RECOVER_AFTER_MINUTES * 60 > SyncService.SYNC_TIMEOUT_SECONDS
+        assert SyncService.STUCK_SYNC_TIMEOUT_MINUTES > SyncService.MANUAL_RECOVER_AFTER_MINUTES
+
+        root = Path(__file__).resolve().parents[2]
+        route = (root / "backend/api/v1/routes/integrations/sync.py").read_text()
+        start = route.index("async def recover_stuck_sync")
+        docstring = route[start:start + 1600]
+        assert "after 5 minutes" not in docstring
+        assert "6 minute" in docstring
+        assert "7 minute" in docstring
+        assert "15 minute" in docstring
+
+        hook = (root / "frontend/lib/hooks/use-integrations.ts").read_text()
+        assert "const SYNC_POLLING_TIMEOUT_MS = 7 * 60 * 1000" in hook
+        assert "6 minute" in hook
+        assert "15 minute" in hook
+
+        beat = (root / "backend/workers/tasks/sync_verification_tasks.py").read_text()
+        assert "STUCK_SYNC_TIMEOUT_MINUTES = 15" in beat
+        assert "MANUAL_RECOVER_AFTER_MINUTES" in beat
+
 
 class TestExceptions:
     def test_sync_error_is_exception(self):
